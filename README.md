@@ -57,6 +57,11 @@ Les variables vides ou absentes reprennent les défauts de `emo_server.py`. `EMO
 | `EMO_HOST` | `http://nimbus:13306` (dans l’image : `http://0.0.0.0:13306`) | URL affichée et port d’écoute |
 | `LEMONADE_HOST` | `http://nimbus:13305/api/v1` | Base OpenAI de Lemonade |
 | `EMO_STT_MODEL` | `Whisper-Small` | Modèle STT ajouté au multipart s’il manque |
+| `EMO_STT_FORCE_MODEL` | `0` | `1` : toujours utiliser `EMO_STT_MODEL`, même si la requête a déjà un champ `model` (le robot envoie `Whisper-Small` en dur) |
+| `EMO_STT_TIMEOUT_S` | `4` | Délai du STT principal quand un secours est configuré (sans secours : 600 s) |
+| `EMO_STT_FALLBACK_URL` | *(vide)* | STT de secours OpenAI-compatible (URL complète `…/v1/audio/transcriptions`). Appelé si le principal échoue, dépasse le délai ou rend un texte vide anormal. Vide = aucun secours |
+| `EMO_STT_FALLBACK_TIMEOUT_S` | `10` | Délai du secours |
+| `EMO_STT_FALLBACK_MODEL` | *(vide)* | Champ `model` envoyé au secours (vide = celui du principal) |
 | `EMO_CHAT_MODEL` | `gemma4e-flash-e2b-FLM` | Modèle chat annoncé / repli Lemonade. Sur nimbus, préférer `gemma4-it-e2b-FLM` |
 | `KOKORO_MODEL` | `kokoro-v1` | Modèle TTS Kokoro |
 | `KOKORO_VOICE_FR` | `ff_siwis` | Voix française |
