@@ -25,6 +25,7 @@ from urllib.request import Request, urlopen
 
 import hermes_tasks
 import vision
+import mood_engine
 
 LABELS = {"neutral", "happy", "sad", "angry", "fear", "surprise"}
 import speaker_id
@@ -985,7 +986,16 @@ class Handler(BaseHTTPRequestHandler):
         if guest and speaker_id.settings()["guest_route"] == "lemonade":
             self._lemonade_chat(body, content_type, "guest")
             return
-        content = prefix + user_text
+        who_info = speakers().who()
+        mood_engine.engine().on_interaction(
+            person_id=who_info[0] if who_info else None,
+            name=who_info[1] if who_info else None,
+            tone=mood["emotion"] if mood["intensity"] >= 0.08 else "neutral",
+        )
+        mood_prefix = mood_engine.engine().prompt_prefix(
+            person_id=who_info[0] if who_info else None
+        )
+        content = mood_prefix + prefix + user_text
         stream = bool(data.get("stream"))
         heavy = is_heavy(user_text)
         payload = {
@@ -1120,6 +1130,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/emotion/status":
             self._json(200, emotion_status())
             return
+        if path == "/v1/mood":
+            self._json(200, mood_engine.engine().full_state())
+            return
+        if path == "/v1/robot/pending":
+            self._json(200, {"items": [], "mood": mood_engine.engine().robot_mood_payload()})
+            return
         if path == "/v1/speakers":
             if self._admin_ok():
                 self._json(200, speakers().listing())
@@ -1217,6 +1233,10 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(body.decode() or "{}")
         except json.JSONDecodeError:
             self._json(400, {"error": "bad json", "body": body.decode(errors="replace")[:200]})
+            return
+        if path == "/v1/mood/reset":
+            keep_people = bool(data.get("keep_people", True))
+            self._json(200, mood_engine.engine().reset(keep_people=keep_people))
             return
         if path == "/affect/text":
             label = parse_label(data.get("label") or data.get("emotion"))
