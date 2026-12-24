@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 import hermes_tasks
+import robot_channel
 import vision
 import mood_engine
 
@@ -1250,6 +1251,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get(self):
         path = self.path.split("?")[0]
+        if robot_channel.maybe_http(self, "GET"):
+            return
+        if robot_channel.maybe_upgrade(self, log=log):
+            return
         if self._admin_skills(path):
             return
         if hermes_tasks.route(self, "GET", path, log=log):
@@ -1272,7 +1277,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, speakers().listing())
             return
         if path == "/config":
-            self._json(200, {**config(), **hermes_tasks.public_config()})
+            self._json(200, {**config(), **hermes_tasks.public_config(), **robot_channel.public_config()})
             return
         if path != "/mood":
             self._json(404, {"error": "not found"})
@@ -1322,6 +1327,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         preview = "(image)" if b'"image_url"' in body[:65536] else body[:200].decode(errors="replace")
         log(f"POST {path} from {self.client_address[0]} {length}b {preview!r}")
+        if robot_channel.maybe_http(self, "POST", body):
+            return
         now = time.time()
         cfg = config()
         if self._admin_skills(path):
