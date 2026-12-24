@@ -232,7 +232,7 @@ const EMO_FR = {
   happy: "joie", sad: "tristesse", angry: "colère", fear: "peur",
   surprise: "surprise", disgust: "dégoût", neutral: "parole",
 };
-const COLORS = {red:1, green:1, blue:1, orange:1, white:1, yellow:1, purple:1, cyan:1, black:1};
+const COLORS = {red:1, green:1, blue:1, orange:1, white:1, yellow:1, purple:1, cyan:1};
 const MOTOR = {forward: 98, back: 64, stop: 0};
 const CONFIRM = new Set(["forward", "back", "home"]);
 const MOTOR_LABEL = {forward: "avance", back: "recule", stop: "stop", home: "rentre"};
@@ -574,10 +574,182 @@ function spoken(text) {
   s = s.replace(/[*_`~]+/g, "");
   return s.replace(/\s+/g, " ").trim();
 }
-const EMO_FACE = {
-  happy: "h0006", sad: "h0010", angry: "h0001", fear: "h0016",
-  surprise: "h0046", disgust: "h0033", disgusted: "h0033", neutral: "h0292"
+function emotionKey(raw) {
+  const key = String(raw || "").trim().toLowerCase();
+  if (key === "disgusted") return "disgust";
+  return EMOTIONS.indexOf(key) >= 0 ? key : "";
+}
+function parseReply(raw) {
+  const source = String(raw || "");
+  let i = 0;
+  while (i < source.length && /\s/.test(source.charAt(i))) i++;
+  const rest = source.slice(i);
+  let key = "";
+  let cut = 0;
+  let bracket = rest.match(/^\[([^\]]+)\]/);
+  if (bracket) {
+    const name = bracket[1].trim().toLowerCase();
+    if (NUANCE[name] || emotionKey(name)) { key = name; cut = bracket[0].length; }
+  }
+  if (!key) {
+    const wrapped = rest.match(/^\(([^)]+)\)/) || rest.match(/^\*([^*]+)\*/);
+    if (wrapped && emotionKey(wrapped[1])) { key = wrapped[1].trim().toLowerCase(); cut = wrapped[0].length; }
+  }
+  if (!key) {
+    const bare = rest.match(/^([A-Za-zÀ-ÿ]+)(?:\s*[:.,]\s*|\s+)/);
+    if (bare && emotionKey(bare[1])) { key = bare[1].toLowerCase(); cut = bare[0].length; }
+  }
+  if (!key) return {emotion: "neutral", face: null, tagged: false, text: source};
+  const nuance = NUANCE[key];
+  return {
+    emotion: nuance ? nuance[0] : emotionKey(key),
+    face: nuance ? nuance[1] : null,
+    tagged: true,
+    text: rest.slice(cut)
+  };
+}
+function isPlaceholder(text) {
+  const t = String(text || "").trim().replace(/^[\s()[\]*.*_]+|[\s()[\]*.*_]+$/g, "").toLowerCase();
+  return !!t && PLACEHOLDER.has(t);
+}
+function wantsLook(text) {
+  const t = " " + String(text || "").toLowerCase().replace(/’/g, "'").replace(/\s+/g, " ").trim() + " ";
+  return VISION.some((phrase) => t.indexOf(phrase) >= 0);
+}
+function actionKind(cmd) {
+  if (cmd.action === "motor" && (cmd.cmd === "forward" || cmd.cmd === "back")) return "move";
+  if (cmd.action === "motor" && cmd.cmd === "home") return "home";
+  if (cmd.action === "photo") return "photo";
+  if (cmd.action === "volume") return "volume";
+  if (cmd.action === "light") return "light";
+  return "other";
+}
+function allowed(kind) {
+  if (!heard.allowed) return true;
+  return heard.allowed.indexOf(kind) >= 0;
+}
+function fuseEmotion(textEmotion, tagged) {
+  const audio = emotionKey(heard.emotion) || "neutral";
+  const conf = Number(heard.confidence) || 0;
+  let result;
+  if (audio !== "neutral" && conf >= 0.7) result = {emotion: audio, score: conf};
+  else if (tagged && textEmotion !== "neutral") result = {emotion: textEmotion, score: 0.7};
+  else result = {emotion: "neutral", score: conf};
+  if (result.emotion === "neutral") return result;
+  const now = Date.now();
+  if (lastReactionAt && now - lastReactionAt < 4000) return {emotion: "neutral", score: result.score};
+  lastReactionAt = now;
+  return result;
+}
+function prosodySpeed(emotion, score) {
+  if (!emotion || emotion === "neutral" || score < 0.45) return 1;
+  const full = PROSODY[emotion];
+  if (!full) return 1;
+  const k = Math.max(0, Math.min(1, (score - 0.45) / 0.55));
+  return 1 + (full - 1) * k;
+}
+function nuanceEmotion(face) {
+  const names = Object.keys(NUANCE);
+  for (let i = 0; i < names.length; i++) if (NUANCE[names[i]][1] === face) return NUANCE[names[i]][0];
+  return null;
+}
+function applyReaction(emotion, nuanceFace) {
+  const pose = POSE[emotion] || POSE.neutral;
+  let faceId = FACE[emotion] || FACE.neutral;
+  const owner = nuanceFace ? nuanceEmotion(nuanceFace) : null;
+  if (nuanceFace && (emotion === "neutral" || emotion === owner || owner == null)) faceId = nuanceFace;
+  showFace(faceId);
+  setEars(pose.ears);
+  if (pose.light) light(true, pose.light);
+  log("pose  " + emotion + "  " + faceId + (pose.light ? "  lumière " + pose.light : "") + "  oreilles " + pose.ears + "°");
+}
+function runLocal(cmd) {
+  if (cmd.action === "motor" && (cmd.cmd === "forward" || cmd.cmd === "back") && document.getElementById("charging").checked) {
+    return sayLine(CHARGING);
+  }
+  if (cmd.action === "volume" && cmd.cmd === "mute") {
+    bus("speech volume 0");
+    log("robot  volume muet");
+    return Promise.resolve();
+  }
+  const order = {action: cmd.action, fields: {}};
+  if (cmd.cmd) order.fields.cmd = cmd.cmd;
+  if (cmd.color) order.fields.color = cmd.color;
+  if (cmd.on === false) order.fields.on = false;
+  if (cmd.duration_ms) order.fields.duration_ms = cmd.duration_ms;
+  const ok = execute(order);
+  log("robot  " + (ok ? "fait" : "refusé") + "  " + JSON.stringify(cmd));
+  return Promise.resolve();
+}
+function act(cmd) {
+  const kind = actionKind(cmd);
+  if (!allowed(kind)) return sayLine(REFUSED);
+  if (kind === "move" || kind === "home") {
+    awaiting = {cmd: cmd, at: Date.now()};
+    log("robot  confirmation  " + kind);
+    return sayLine(ASK_MOVE);
+  }
+  return runLocal(cmd);
+}
+const FACE = {
+  happy: "h0020", sad: "h0119", angry: "h0001", fear: "h0133",
+  surprise: "h0046", disgust: "h0033", neutral: "h0059"
 };
+const NUANCE = {
+  love: ["happy", "h0027"], heart: ["happy", "h0116"], laugh: ["happy", "h0006"],
+  wink: ["happy", "h0036"], cry: ["sad", "h0010"], thinking: ["neutral", "h0181"],
+  sleepy: ["neutral", "h0039"], cold: ["neutral", "h0051"], hot: ["neutral", "h0099"]
+};
+const POSE = {
+  happy: {ears: 60, light: "yellow"}, sad: {ears: 40, light: "blue"},
+  angry: {ears: 70, light: "red"}, fear: {ears: 30, light: "cyan"},
+  surprise: {ears: 90, light: "white"}, disgust: {ears: 50, light: "purple"},
+  neutral: {ears: 0, light: null}
+};
+const PROSODY = {
+  happy: 1.08, sad: 0.90, angry: 1.06, fear: 1.10, surprise: 1.05, disgust: 0.95
+};
+const EMOTIONS = ["happy", "sad", "angry", "fear", "surprise", "disgust", "neutral"];
+const SPOKEN_ERROR = "Désolé, je n'arrive pas à joindre le serveur.";
+const NO_ANSWER = "Je n'ai pas de réponse, tu peux répéter ?";
+const ASK_MOVE = "Je peux y aller ?";
+const CANCELLED = "D'accord, je ne bouge pas.";
+const REFUSED = "Je n'ai pas le droit de faire ça pour toi.";
+const CHARGING = "Je charge, je ne peux pas marcher.";
+const BLIND = "(RUX a voulu regarder mais n'a pas pu : caméra indisponible) ";
+const SYSTEM_PROMPT = "Tu es la voix d'un petit robot. Réponds en français parlé, en une ou deux phrases courtes. Pas de markdown, pas d'étoiles, pas de listes, pas de titres. "
+  + "Commence toujours ta réponse par une seule balise parmi [happy] [sad] [angry] [fear] [surprise] [disgust] [neutral] qui décrit le ton de ta réponse. Prends neutral dès que le ton est ordinaire, et happy seulement si la réponse est vraiment joyeuse. Puis réponds normalement sans répéter la balise.";
+const VISION = [
+  "qu'est-ce que tu vois", "qu'est ce que tu vois", "que vois-tu", "que vois tu", "tu vois quoi",
+  "tu vois ça", "tu vois ca", "regarde ça", "regarde ca", "regarde ce", "regarde cette",
+  "regarde mon", "regarde ma", "regarde mes", "lis ça", "lis ca", "lis ce", "lis cette", "lis-moi",
+  "lis moi", "décris ce que", "decris ce que", "c'est quoi ça", "c'est quoi ca",
+  "qu'est-ce que c'est que ça", "qu'est-ce que je tiens", "qu'est ce que je tiens",
+  "combien de doigts", "de quelle couleur est", "what do you see", "look at this"
+];
+const SKILL = {
+  "avance": {action: "motor", cmd: "forward"},
+  "walk forward": {action: "motor", cmd: "forward"},
+  "marche": {action: "motor", cmd: "forward"},
+  "recule": {action: "motor", cmd: "back"},
+  "walk back": {action: "motor", cmd: "back"},
+  "plus fort": {action: "volume", cmd: "up"},
+  "volume up": {action: "volume", cmd: "up"},
+  "moins fort": {action: "volume", cmd: "down"},
+  "volume down": {action: "volume", cmd: "down"},
+  "tais-toi": {action: "volume", cmd: "mute"},
+  "mute": {action: "volume", cmd: "mute"},
+  "photo": {action: "photo"},
+  "take a photo": {action: "photo"},
+  "rentre": {action: "motor", cmd: "home"},
+  "go home": {action: "motor", cmd: "home"}
+};
+const PLACEHOLDER = new Set(["empty", "empty response", "none", "null", "nil", "n/a", "no response", "no content"]);
+const YES = /^\W*(oui|ouais|vas[- ]y|d'accord|ok|okay|go|yes|allez)\b/i;
+const NO = /^\W*(non|nan|stop|attends|annule|pas maintenant)\b/i;
+let heard = {emotion: "neutral", confidence: 0, allowed: null};
+let awaiting = null;
+let lastReactionAt = 0;
 let sidecarConfig = null;
 async function loadConfig(quiet) {
   try {
@@ -603,22 +775,69 @@ function isChatModel(name) {
   return n.indexOf("whisper") < 0 && n.indexOf("kokoro") < 0 && n.indexOf("tts") < 0 && n.indexOf("emotion") < 0;
 }
 async function resolveChatModel() {
-  // Le modèle est celui du serveur OpenAI (Lemonade ou nanobot), pas un nom local.
+  const asked = (sidecarConfig && sidecarConfig.chat_model) || "";
   try {
     const res = await api("GET", "/v1/models");
     const data = JSON.parse(textOf(res.buf) || "{}");
     const names = (data.data || []).map((item) => (item && (item.id || item.name)) || item).filter(Boolean);
-    const chat = names.filter(isChatModel);
-    logApi("GET", "/v1/models", res.status, res.ms, null, chat.length + " modèles de chat sur le serveur");
-    return chat[0] || "";
+    const wanted = String(asked).trim().toLowerCase();
+    const hit = wanted && (names.find((name) => String(name).toLowerCase() === wanted)
+      || names.find((name) => {
+        const id = String(name).toLowerCase();
+        return id.endsWith("/" + wanted) || id.endsWith(":" + wanted);
+      }));
+    const picked = hit || asked || names.find(isChatModel) || "";
+    logApi("GET", "/v1/models", res.status, res.ms, null, "modèle " + (picked || "—"));
+    return picked;
   } catch (err) {
     log("api  GET /v1/models impossible  " + err);
-    return "";
+    return asked;
   }
 }
-async function askBrain(text, image) {
+function sayLine(text, speed) {
+  const say = String(text || "").trim();
+  if (say) {
+    sayEl.textContent = say;
+    log("     lu  « " + say + " »");
+  }
+  if (!say || !document.getElementById("tts").checked) return Promise.resolve();
+  const body = {model: "tts-1", input: say, voice: "ff_siwis"};
+  if (speed && Math.abs(speed - 1) > 0.015) body.speed = Math.round(speed * 1000) / 1000;
+  return api("POST", "/v1/audio/speech", body).then((speech) => {
+    if ((speech.ctype || "").indexOf("audio/") !== 0 || speech.status >= 300) {
+      logApi("POST", "/v1/audio/speech", speech.status, speech.ms, speech.route, textOf(speech.buf).slice(0, 180));
+      return;
+    }
+    logApi("POST", "/v1/audio/speech", speech.status, speech.ms, speech.route, "audio " + speech.buf.byteLength + " o");
+    const url = URL.createObjectURL(new Blob([speech.buf], {type: speech.ctype}));
+    return new Promise((resolve) => {
+      const player = new Audio(url);
+      const done = () => { URL.revokeObjectURL(url); resolve(); };
+      player.onended = done;
+      player.onerror = done;
+      player.play().catch(done);
+    });
+  }).catch((err) => { log("api  POST /v1/audio/speech impossible  " + err); });
+}
+async function askBrain(text, image, fromVoice) {
   const phrase = (text || "").trim();
+  if (!fromVoice) heard = {emotion: "neutral", confidence: 0, allowed: heard.allowed};
   if (!phrase && !image) { log("api  rien à envoyer"); return; }
+  if (phrase && awaiting && Date.now() - awaiting.at <= 10000) {
+    const cmd = awaiting.cmd;
+    awaiting = null;
+    const said = phrase.replace(/’/g, "'");
+    if (YES.test(said)) {
+      if (allowed(actionKind(cmd))) await runLocal(cmd);
+      else await sayLine(REFUSED);
+      return;
+    }
+    if (NO.test(said)) { await sayLine(CANCELLED); return; }
+  } else {
+    awaiting = null;
+  }
+  const skill = SKILL[phrase.toLowerCase()];
+  if (skill) { await act(skill); return; }
   showFace("h0242");
   if (phrase) {
     try {
@@ -635,58 +854,55 @@ async function askBrain(text, image) {
       log("api  POST /hermes/intent impossible  " + err);
     }
   }
-  const content = image
-    ? [{type: "text", text: phrase || "Qu'est-ce que tu vois ?"}, {type: "image_url", image_url: {url: image}}]
-    : phrase;
-  const asked = image ? ("photo " + Math.round(image.length / 1024) + " ko, « " + (phrase || "Qu'est-ce que tu vois ?") + " »") : ("« " + phrase.slice(0, 160) + " »");
-  const cfg = await loadConfig(true);
-  const payload = {stream: false, messages: [{role: "user", content: content}]};
-  if (!(cfg && cfg.nanobot_enabled)) {
-    const model = await resolveChatModel();
-    if (model) payload.model = model;
-    log("api  serveur de chat  " + (model || "(liste vide)"));
-  } else {
-    log("api  serveur de chat  nanobot (son modèle, pas celui du sidecar)");
+  let photo = image || "";
+  let userText = phrase;
+  if (!photo && wantsLook(phrase)) {
+    photo = captureFrame();
+    if (photo) {
+      showShot(photo);
+      log("api  regard  photo prise");
+    } else {
+      userText = BLIND + phrase;
+      log("api  regard  caméra indisponible");
+    }
   }
+  const content = photo
+    ? [{type: "text", text: userText || "Qu'est-ce que tu vois ?"}, {type: "image_url", image_url: {url: photo}}]
+    : userText;
+  const asked = photo ? ("photo " + Math.round(photo.length / 1024) + " ko, « " + (userText || "").slice(0, 120) + " »") : ("« " + userText.slice(0, 160) + " »");
+  await loadConfig(true);
+  const model = await resolveChatModel();
+  const payload = {stream: false, messages: [{role: "system", content: SYSTEM_PROMPT}, {role: "user", content: content}]};
+  if (model) payload.model = model;
+  log("api  modèle " + (model || "(celui du serveur)"));
   let chat;
   try {
     chat = await api("POST", "/v1/chat/completions", payload);
   } catch (err) {
     log("api  POST /v1/chat/completions impossible  " + err);
+    await sayLine(SPOKEN_ERROR);
     return;
   }
-  const reply = readAssistant(textOf(chat.buf));
+  const raw = textOf(chat.buf);
+  const reply = readAssistant(raw);
   const route = chat.route ? (chat.route + (chat.reason ? " (" + chat.reason + ")" : "")) : null;
   logApi("POST", "/v1/chat/completions", chat.status, chat.ms, route, asked);
-  log("     « " + (reply || textOf(chat.buf).slice(0, 240)) + " »");
-  await react(reply);
+  log("     « " + (reply || raw.slice(0, 240)) + " »");
+  const failed = chat.status >= 400 || /^\s*(ERR |<!DOCTYPE|<!doctype|<html)/i.test(raw);
+  await react(failed ? "" : reply, failed);
 }
-async function react(reply) {
-  const say = spoken(reply);
+async function react(reply, failed) {
+  if (failed) { await sayLine(SPOKEN_ERROR); return; }
+  const parsed = parseReply(reply);
+  const say = spoken(parsed.text);
+  if (isPlaceholder(say)) { await sayLine(NO_ANSWER); return; }
   const tags = commandsFromTags(reply);
-  if (say) {
-    sayEl.textContent = say;
-    if (stage) stage.setEmotion("neutral");
-    if (say !== String(reply || "").replace(/\s+/g, " ").trim()) log("     lu  « " + say + " »");
-  }
-  if (!tags.length) log("api  aucune balise [move:] [light:] [photo] [home] [volume:]");
-  for (const cmd of tags) await push("/robot/command", cmd);
-  if (say && document.getElementById("tts").checked) {
-    try {
-      const speech = await api("POST", "/v1/audio/speech", {model: "tts-1", input: say.slice(0, 400), voice: "ff_siwis"});
-      if ((speech.ctype || "").indexOf("audio/") === 0 && speech.status < 300) {
-        logApi("POST", "/v1/audio/speech", speech.status, speech.ms, speech.route, "audio " + speech.buf.byteLength + " o");
-        const url = URL.createObjectURL(new Blob([speech.buf], {type: speech.ctype}));
-        const player = new Audio(url);
-        player.onended = () => URL.revokeObjectURL(url);
-        player.play();
-      } else {
-        logApi("POST", "/v1/audio/speech", speech.status, speech.ms, speech.route, textOf(speech.buf).slice(0, 180));
-      }
-    } catch (err) {
-      log("api  POST /v1/audio/speech impossible  " + err);
-    }
-  }
+  if (tags.length > 1) log("robot  une seule action, " + (tags.length - 1) + " ignorée(s)");
+  else if (!tags.length) log("api  aucune balise [move:] [light:] [photo] [home] [volume:]");
+  const fused = fuseEmotion(parsed.emotion, parsed.tagged);
+  applyReaction(fused.emotion, parsed.face);
+  if (say) await sayLine(say, prosodySpeed(fused.emotion, fused.score));
+  if (tags[0]) await act(tags[0]);
 }
 let micStop = null;
 function mergeFloat(chunks) {
@@ -771,22 +987,29 @@ async function toggleMic() {
     const wav = encodeWav(samples, 16000);
     const form = new FormData();
     form.append("file", wav, "micro.wav");
-    let heard;
+    form.append("language", "fr");
+    let stt;
     try {
-      heard = await api("POST", "/v1/audio/transcriptions", form);
+      stt = await api("POST", "/v1/audio/transcriptions", form);
     } catch (err) {
       log("api  POST /v1/audio/transcriptions impossible  " + err);
       return;
     }
     let data = {};
-    try { data = JSON.parse(textOf(heard.buf) || "{}"); } catch (err) { data = {}; }
-    const who = data.speaker || data.name || data.person || "";
-    logApi("POST", "/v1/audio/transcriptions", heard.status, heard.ms, null,
+    try { data = JSON.parse(textOf(stt.buf) || "{}"); } catch (err) { data = {}; }
+    const who = data.speaker_name || data.speaker || data.name || data.person || "";
+    heard = {
+      emotion: data.emotion || "neutral",
+      confidence: Number(data.emotion_confidence != null ? data.emotion_confidence : data.confidence) || 0,
+      allowed: Array.isArray(data.allowed_actions) ? data.allowed_actions : null
+    };
+    logApi("POST", "/v1/audio/transcriptions", stt.status, stt.ms, null,
       "« " + (data.text || "") + " »"
-      + (data.emotion ? "  émotion=" + data.emotion + " " + (data.emotion_confidence || "") : "")
+      + (data.emotion ? "  émotion=" + data.emotion + " " + (heard.confidence || "") : "")
       + (who ? "  locuteur=" + who : ""));
-    if (data.emotion && EMO_FACE[data.emotion]) showFace(EMO_FACE[data.emotion]);
-    if (data.text) await askBrain(data.text, null);
+    const face = FACE[emotionKey(data.emotion)];
+    if (face) showFace(face);
+    if (data.text) await askBrain(data.text, null, true);
   };
 }
 let shotUrl = "";
@@ -817,15 +1040,20 @@ async function openCam() {
   video.classList.add("on");
   document.getElementById("cam").textContent = "Fermer";
 }
-function takePhoto() {
+function captureFrame() {
   const video = document.getElementById("cam-view");
-  if (!video.videoWidth) { log("api  caméra pas prête"); return; }
+  if (!video.videoWidth) return "";
   const canvas = document.createElement("canvas");
   canvas.width = video.videoWidth;
   canvas.height = video.videoHeight;
   canvas.getContext("2d").drawImage(video, 0, 0);
-  const url = canvas.toDataURL("image/jpeg", 0.82);
+  return canvas.toDataURL("image/jpeg", 0.82);
+}
+function takePhoto() {
+  const url = captureFrame();
+  if (!url) { log("api  caméra pas prête"); return; }
   showShot(url);
+  const video = document.getElementById("cam-view");
   log("api  photo " + video.videoWidth + "×" + video.videoHeight + "  " + Math.round(url.length / 1024) + " ko");
 }
 document.getElementById("mic").onclick = () => { toggleMic(); };
