@@ -25,6 +25,7 @@ from urllib.request import Request, urlopen
 
 import hermes_tasks
 import vision
+import mood_engine
 
 LABELS = {"neutral", "happy", "sad", "angry", "fear", "surprise"}
 import speaker_id
@@ -64,6 +65,16 @@ DEFAULTS = {
     # Texte d'amorce Whisper (champ multipart `prompt`) : noms propres à bien reconnaître
     # (« Hermès », « RUX »). Vide = rien d'ajouté.
     "EMO_STT_PROMPT": "",
+    # 1 = toujours utiliser EMO_STT_MODEL, même si l'appli envoie un autre champ model
+    # (le robot envoie model=Whisper-Small). 0 = le champ de la requête est respecté.
+    "EMO_STT_FORCE_MODEL": "0",
+    # Délai (s) du STT principal quand un secours est configuré ; sans secours : 600 s.
+    "EMO_STT_TIMEOUT_S": "4",
+    # STT de secours (OpenAI-compatible, URL complète .../v1/audio/transcriptions). Vide = aucun secours.
+    "EMO_STT_FALLBACK_URL": "",
+    "EMO_STT_FALLBACK_TIMEOUT_S": "10",
+    # Champ model envoyé au secours (vide = le même que pour le principal).
+    "EMO_STT_FALLBACK_MODEL": "",
     "EMO_CHAT_MODEL": "gemma4e-flash-e2b-FLM",
     "NANOBOT_URL": "",
     "NANOBOT_API_KEY": "",
@@ -85,6 +96,14 @@ def env(name):
     if raw is None or not raw.strip():
         return DEFAULTS[name]
     return raw.strip()
+
+
+def _float_env(name, default):
+    try:
+        value = float(env(name))
+    except ValueError:
+        return default
+    return value if value > 0 else default
 
 
 def config():
@@ -112,6 +131,11 @@ def config():
         "ort_providers": env("EMO_ORT_PROVIDERS"),
         "audio_labels": env("EMO_AUDIO_LABELS"),
         "stt_model": env("EMO_STT_MODEL"),
+        "stt_force_model": env("EMO_STT_FORCE_MODEL").lower() in ("1", "true", "yes", "on"),
+        "stt_timeout": _float_env("EMO_STT_TIMEOUT_S", 4.0),
+        "stt_fallback_url": env("EMO_STT_FALLBACK_URL"),
+        "stt_fallback_timeout": _float_env("EMO_STT_FALLBACK_TIMEOUT_S", 10.0),
+        "stt_fallback_model": env("EMO_STT_FALLBACK_MODEL"),
         "chat_model": env("EMO_CHAT_MODEL"),
         "nanobot_url": env("NANOBOT_URL").rstrip("/"),
         "nanobot_session": env("NANOBOT_SESSION"),
@@ -140,6 +164,21 @@ def _with_form_field(body, content_type, name, value):
     field = (closing[:-2] + b'\r\nContent-Disposition: form-data; name="' + name.encode()
              + b'"\r\n\r\n' + value.encode() + b"\r\n")
     return body[:index] + field + body[index:]
+
+
+def _set_form_field(body, content_type, name, value):
+    """Remplace la valeur du champ texte multipart `name` (l'ajoute s'il manque)."""
+    match = re.search(r'boundary="?([^";]+)"?', content_type)
+    if not match or not value:
+        return body
+    boundary = re.escape(match.group(1).encode())
+    pattern = re.compile(
+        rb'(Content-Disposition:\s*form-data;\s*name="' + re.escape(name.encode())
+        + rb'"\r\n(?:[^\r\n]+\r\n)*\r\n)(.*?)(\r\n--' + boundary + rb')',
+        re.S | re.I,
+    )
+    new, count = pattern.subn(lambda m: m.group(1) + value.encode() + m.group(3), body, count=1)
+    return new if count else _with_form_field(body, content_type, name, value)
 
 
 def _with_model_field(body, content_type, model):
@@ -436,6 +475,97 @@ def audio_vote(wav):
 
 def log(msg):
     print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+# --- STT : modèle principal + secours -----------------------------------------
+
+def _stt_post(url, body, content_type, timeout):
+    """POST multipart au STT. Retourne (status, raw, content_type) ; lève sur erreur réseau ou délai."""
+    request = Request(url, data=body, headers={"Content-Type": content_type}, method="POST")
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            return response.status, response.read(), response.headers.get("Content-Type")
+    except HTTPError as exc:
+        return exc.code, exc.read(), exc.headers.get("Content-Type")
+
+
+def _stt_text(raw):
+    """(lisible, texte) d'une réponse STT JSON."""
+    try:
+        payload = json.loads(raw.decode())
+    except (ValueError, UnicodeDecodeError):
+        return False, ""
+    if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+        return False, ""
+    return True, payload["text"].strip()
+
+
+def _expects_speech(audio, min_seconds=1.0):
+    """Vrai si le WAV dure au moins `min_seconds` et dépasse EMO_MIN_RMS : un texte vide est alors anormal."""
+    import array
+    try:
+        with wave.open(io.BytesIO(audio)) as stream:
+            if stream.getsampwidth() != 2 or stream.getframerate() <= 0:
+                return False
+            if stream.getnframes() / stream.getframerate() < min_seconds:
+                return False
+            samples = array.array("h")
+            samples.frombytes(stream.readframes(stream.getnframes()))
+    except Exception:
+        return False
+    if not samples:
+        return False
+    rms = (sum(v * v for v in samples) / len(samples)) ** 0.5 / 32768.0
+    return rms >= float(env("EMO_MIN_RMS") or 0)
+
+
+def transcribe_with_fallback(cfg, body, content_type, audio, log=log):
+    """STT principal (Lemonade), puis secours si erreur, délai ou texte vide anormal.
+
+    Retourne (status, raw, content_type, engine) avec engine = "principal" ou "secours".
+    Sans EMO_STT_FALLBACK_URL : un seul appel, délai de 600 s, comme avant.
+    """
+    primary_url = cfg["lemonade_host"] + "/audio/transcriptions"
+    fallback_url = cfg["stt_fallback_url"]
+    timeout = cfg["stt_timeout"] if fallback_url else 600.0
+    started = time.time()
+    result = None
+    reason = ""
+    try:
+        result = _stt_post(primary_url, body, content_type, timeout)
+        readable, text = _stt_text(result[1])
+        if not 200 <= result[0] < 300:
+            reason = "HTTP %s" % result[0]
+        elif not readable:
+            reason = "réponse illisible"
+        elif not text and _expects_speech(audio):
+            reason = "texte vide"
+    except Exception as exc:
+        reason = "délai dépassé (%.1fs)" % timeout if "timed out" in str(exc) else "%s: %s" % (type(exc).__name__, exc)
+    elapsed = time.time() - started
+    if not reason:
+        log("stt engine=principal model=%s latence=%.2fs" % (cfg["stt_model"], elapsed))
+        return result + ("principal",)
+    if not fallback_url:
+        log("stt engine=principal model=%s latence=%.2fs problème=%s (pas de secours)" % (cfg["stt_model"], elapsed, reason))
+        if result:
+            return result + ("principal",)
+        return 502, json.dumps({"error": "stt unavailable: " + reason}).encode(), "application/json", "principal"
+    log("stt principal KO (%s) après %.2fs, essai du secours %s" % (reason, elapsed, fallback_url))
+    started = time.time()
+    try:
+        fallback_body = _set_form_field(body, content_type, "model", cfg["stt_fallback_model"]) if cfg["stt_fallback_model"] else body
+        status, raw, ctype = _stt_post(fallback_url, fallback_body, content_type, cfg["stt_fallback_timeout"])
+        readable, text = _stt_text(raw)
+        if 200 <= status < 300 and readable and (text or not result or not 200 <= result[0] < 300):
+            log("stt engine=secours latence=%.2fs texte=%d car." % (time.time() - started, len(text)))
+            return status, raw, ctype, "secours"
+        log("stt secours inutilisable (HTTP %s, texte=%d car.) après %.2fs" % (status, len(text), time.time() - started))
+    except Exception as exc:
+        log("stt secours KO après %.2fs : %s: %s" % (time.time() - started, type(exc).__name__, exc))
+    if result:
+        return result + ("principal",)
+    return 502, json.dumps({"error": "stt unavailable: " + reason}).encode(), "application/json", "principal"
 
 
 # --- nanobot (optional chat brain) ------------------------------------------
@@ -805,14 +935,18 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": "missing audio file"})
             return
         audio = parts["file"][1]
-        if "model" not in fields:
-            body = _with_model_field(body, content_type, config()["stt_model"])
+        cfg = config()
+        if cfg["stt_force_model"]:
+            # Le robot envoie model=Whisper-Small en dur : on impose EMO_STT_MODEL.
+            body = _set_form_field(body, content_type, "model", cfg["stt_model"])
+        elif "model" not in fields:
+            body = _with_model_field(body, content_type, cfg["stt_model"])
         if "prompt" not in fields and env("EMO_STT_PROMPT"):
             # Amorce Whisper : sans elle, « Où en est Hermès ? » devient « ou un Hermès ».
             body = _with_form_field(body, content_type, "prompt", env("EMO_STT_PROMPT"))
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=3)
         try:
-            upstream = executor.submit(self._proxy, self.path.split("?")[0], body, content_type)
+            upstream = executor.submit(transcribe_with_fallback, cfg, body, content_type, audio)
             def classify():
                 result = onnx_audio_vote(audio)
                 return (
@@ -830,11 +964,9 @@ class Handler(BaseHTTPRequestHandler):
                     log(f"speaker id failed: {type(exc).__name__}: {exc}")
                     return None
             identified = executor.submit(who)
-            response = upstream.result()
-            with response:
-                raw = response.read()
-            if not 200 <= response.status < 300:
-                self._raw(response.status, raw, response.headers.get("Content-Type"))
+            status, raw, content_type_out, _engine = upstream.result()
+            if not 200 <= status < 300:
+                self._raw(status, raw, content_type_out)
                 return
             (label, confidence), source, raw_label, raw_confidence = classified.result()
             observe(label, confidence, time.time())
@@ -843,7 +975,7 @@ class Handler(BaseHTTPRequestHandler):
             speaker = identified.result()
             if speaker:
                 payload.update(speaker)
-            self._json(response.status, payload)
+            self._json(status, payload)
         finally:
             executor.shutdown(wait=True)
 
@@ -985,7 +1117,16 @@ class Handler(BaseHTTPRequestHandler):
         if guest and speaker_id.settings()["guest_route"] == "lemonade":
             self._lemonade_chat(body, content_type, "guest")
             return
-        content = prefix + user_text
+        who_info = speakers().who()
+        mood_engine.engine().on_interaction(
+            person_id=who_info[0] if who_info else None,
+            name=who_info[1] if who_info else None,
+            tone=mood["emotion"] if mood["intensity"] >= 0.08 else "neutral",
+        )
+        mood_prefix = mood_engine.engine().prompt_prefix(
+            person_id=who_info[0] if who_info else None
+        )
+        content = mood_prefix + prefix + user_text
         stream = bool(data.get("stream"))
         heavy = is_heavy(user_text)
         payload = {
@@ -1120,6 +1261,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/emotion/status":
             self._json(200, emotion_status())
             return
+        if path == "/v1/mood":
+            self._json(200, mood_engine.engine().full_state())
+            return
+        if path == "/v1/robot/pending":
+            self._json(200, {"items": [], "mood": mood_engine.engine().robot_mood_payload()})
+            return
         if path == "/v1/speakers":
             if self._admin_ok():
                 self._json(200, speakers().listing())
@@ -1217,6 +1364,10 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(body.decode() or "{}")
         except json.JSONDecodeError:
             self._json(400, {"error": "bad json", "body": body.decode(errors="replace")[:200]})
+            return
+        if path == "/v1/mood/reset":
+            keep_people = bool(data.get("keep_people", True))
+            self._json(200, mood_engine.engine().reset(keep_people=keep_people))
             return
         if path == "/affect/text":
             label = parse_label(data.get("label") or data.get("emotion"))
