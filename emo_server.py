@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 import hermes_tasks
+import robot_channel
 import vision
 
 LABELS = {"neutral", "happy", "sad", "angry", "fear", "surprise"}
@@ -1109,6 +1110,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get(self):
         path = self.path.split("?")[0]
+        if robot_channel.maybe_upgrade(self, log=log):
+            return
         if self._admin_skills(path):
             return
         if hermes_tasks.route(self, "GET", path, log=log):
@@ -1125,7 +1128,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, speakers().listing())
             return
         if path == "/config":
-            self._json(200, {**config(), **hermes_tasks.public_config()})
+            self._json(200, {**config(), **hermes_tasks.public_config(), **robot_channel.public_config()})
             return
         if path != "/mood":
             self._json(404, {"error": "not found"})
