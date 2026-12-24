@@ -36,9 +36,19 @@ Jeton optionnel : `ROBOT_WS_TOKEN`. Le robot l'envoie dans `X-Robot-Token` (ou `
 
 Les balises déjà utilisées par l'app (`[move:forward]`, `[light:purple]`, `[photo]`, …) peuvent être repoussées sur le socket avec `hub.relay_tags(texte)`.
 
+## Simulateur
+
+Ouvrir `http://<hôte>:13306/robot/sim` pendant que le sidecar tourne.
+
+La page se connecte comme le robot (`ws://<hôte>/robot`), affiche le visage, l'antenne, la phrase, et le journal du bus (`face`, `motion`, `light`, `ears`, `speech`). Les déplacements `forward`, `back` et `home` demandent « Je peux y aller ? ». En charge, ils sont refusés.
+
+Les boutons de droite font `POST /robot/command` et `POST /robot/speak`. Le sidecar renvoie la commande sur le WebSocket, donc le panneau de gauche la reçoit comme le vrai robot. `delivered` vaut le nombre de robots connectés.
+
+Une action inconnue répond 400 et n'est pas envoyée. Si `ROBOT_WS_TOKEN` est défini, la page et ces POST doivent envoyer le même jeton.
+
 ## Branchement
 
-- Sidecar : `robot_channel.maybe_upgrade` est appelé au début de `Handler._get`.
+- Sidecar : `robot_channel.maybe_upgrade` est appelé au début de `Handler._get`. `GET /robot/sim` sert le simulateur, `POST /robot/command` et `POST /robot/speak` poussent une commande vers les robots connectés.
 - App : [client/kotlin/RobotChannel.kt](../client/kotlin/RobotChannel.kt) se copie dans `voice-core` (`com.geeui.voice.bus`). OkHttp garde le socket et appelle `interpretFrame` / `applyOrder`.
 
 ## Cahier de test

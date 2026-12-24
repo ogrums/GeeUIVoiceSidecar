@@ -1110,6 +1110,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get(self):
         path = self.path.split("?")[0]
+        if robot_channel.maybe_http(self, "GET"):
+            return
         if robot_channel.maybe_upgrade(self, log=log):
             return
         if self._admin_skills(path):
@@ -1178,6 +1180,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         preview = "(image)" if b'"image_url"' in body[:65536] else body[:200].decode(errors="replace")
         log(f"POST {path} from {self.client_address[0]} {length}b {preview!r}")
+        if robot_channel.maybe_http(self, "POST", body):
+            return
         now = time.time()
         cfg = config()
         if self._admin_skills(path):

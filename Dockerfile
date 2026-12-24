@@ -12,8 +12,8 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && mkdir -p /models /data \
     && chown sidecar:sidecar /models /data
 
-COPY *.py entrypoint.sh ./
-RUN rm -f test_*.py && chmod 755 entrypoint.sh && chown sidecar:sidecar *.py entrypoint.sh
+COPY *.py robot_sim.html entrypoint.sh ./
+RUN rm -f test_*.py && chmod 755 entrypoint.sh && chown sidecar:sidecar *.py robot_sim.html entrypoint.sh
 
 EXPOSE 13306
 

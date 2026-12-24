@@ -210,6 +210,46 @@ class LiveSocketTest(unittest.TestCase):
         message = json.loads(_read_one_text(sock, rest))
         self.assertEqual("motor", message["action"])
 
+    def test_simulator_page_and_injected_command(self):
+        page = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        page.sendall(b"GET /robot/sim HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        head, rest = _read_http_head(page)
+        while True:
+            chunk = page.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        page.close()
+        self.assertIn("200", head.split("\r\n", 1)[0])
+        self.assertIn("RUX simulé", rest.decode("utf-8"))
+
+        sock, _, pending = _open_client(self.port)
+        self.addCleanup(sock.close)
+        body = json.dumps({"action": "expression", "code": "h0006"}).encode()
+        push = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        push.sendall(
+            b"POST /robot/command HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            + f"Content-Length: {len(body)}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n".encode()
+            + body
+        )
+        posted, _ = _read_http_head(push)
+        push.close()
+        self.assertIn("200", posted.split("\r\n", 1)[0])
+        message = json.loads(_read_one_text(sock, pending))
+        self.assertEqual("expression", message["action"])
+        self.assertEqual("h0006", message["code"])
+
+        bad = json.dumps({"action": "reboot"}).encode()
+        push = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        push.sendall(
+            b"POST /robot/command HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            + f"Content-Length: {len(bad)}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n".encode()
+            + bad
+        )
+        posted, _ = _read_http_head(push)
+        push.close()
+        self.assertIn("400", posted.split("\r\n", 1)[0])
+
 
 _last_frame_masked = 0
 
@@ -249,7 +289,15 @@ def _read_one_text(sock, pending=b""):
 def _serve():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if rc.maybe_http(self, "GET"):
+                return
             if not rc.maybe_upgrade(self, log=lambda *_: None):
+                self.send_error(404)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length)
+            if not rc.maybe_http(self, "POST", body):
                 self.send_error(404)
 
         def log_message(self, fmt, *args):

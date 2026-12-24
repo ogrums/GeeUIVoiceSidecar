@@ -19,10 +19,14 @@ import os
 import re
 import struct
 import threading
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PATH = "/robot"
+SIM_PATH = "/robot/sim"
+COMMAND_PATH = "/robot/command"
+SPEAK_PATH = "/robot/speak"
 MAX_PAYLOAD = 65536
 
 ACTIONS = {"expression", "motor", "light", "antenna", "display", "photo", "volume"}
@@ -372,9 +376,70 @@ def _reject(handler, code, payload):
         f"HTTP/1.1 {code} {reason}\r\n"
         "Content-Type: application/json; charset=utf-8\r\n"
         f"Content-Length: {len(body)}\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
         "Connection: close\r\n"
         "\r\n"
     ).encode("ascii") + body
+    handler.wfile.write(raw)
+    handler.wfile.flush()
+
+
+def maybe_http(handler, method, body=b""):
+    """Simulator page and command injection. True if this request is finished."""
+    path = handler.path.split("?", 1)[0]
+    if method == "OPTIONS" and path in (SIM_PATH, COMMAND_PATH, SPEAK_PATH):
+        _cors(handler, 204, b"")
+        return True
+    if method == "GET" and path == SIM_PATH:
+        _cors(handler, 200, _sim_page(), "text/html; charset=utf-8")
+        return True
+    if method == "POST" and path in (COMMAND_PATH, SPEAK_PATH):
+        if not _authorized(handler):
+            _reject(handler, 401, {"error": "jeton robot invalide"})
+            return True
+        try:
+            data = json.loads(body.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            _reject(handler, 400, {"error": "json invalide"})
+            return True
+        if not isinstance(data, dict):
+            _reject(handler, 400, {"error": "objet JSON attendu"})
+            return True
+        try:
+            if path == SPEAK_PATH:
+                message = build_speak(data.get("text"), data.get("emotion") or "neutral")
+            else:
+                fields = {
+                    key: data[key]
+                    for key in ("code", "cmd", "color", "on", "angle", "text", "duration_ms")
+                    if key in data
+                }
+                message = build_command(hub.next_id(), data.get("action"), fields)
+        except ProtocolError as exc:
+            _reject(handler, 400, {"error": str(exc)})
+            return True
+        delivered = hub.broadcast(message)
+        _cors(handler, 200, json.dumps({**message, "delivered": delivered}, ensure_ascii=False).encode("utf-8"))
+        return True
+    return False
+
+
+def _sim_page():
+    return Path(__file__).with_name("robot_sim.html").read_bytes()
+
+
+def _cors(handler, code, payload, content_type="application/json; charset=utf-8"):
+    reason = "No Content" if code == 204 else "OK"
+    raw = (
+        f"HTTP/1.1 {code} {reason}\r\n"
+        f"Content-Type: {content_type}\r\n"
+        f"Content-Length: {len(payload)}\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Headers: Content-Type, X-Robot-Token\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    ).encode("ascii") + payload
     handler.wfile.write(raw)
     handler.wfile.flush()
 
