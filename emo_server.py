@@ -893,10 +893,12 @@ class Handler(BaseHTTPRequestHandler):
             {"X-TTS-Engine": "kokoro"},
         )
 
-    def _raw(self, code, raw, content_type=None):
+    def _raw(self, code, raw, content_type=None, extra_headers=None):
         self.send_response(code)
         self.send_header("Content-Type", content_type or "application/octet-stream")
         self.send_header("Content-Length", str(len(raw)))
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, str(value))
         self.end_headers()
         self.wfile.write(raw)
 
@@ -907,6 +909,7 @@ class Handler(BaseHTTPRequestHandler):
         for name in ("Content-Type", "Cache-Control"):
             if response.headers.get(name):
                 self.send_header(name, response.headers[name])
+        self.send_header("X-Chat-Route", "nanobot")
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         seen_done = False
@@ -963,12 +966,15 @@ class Handler(BaseHTTPRequestHandler):
             return False
         log(f"chat route=local reply={reply[:80]!r}")
         content_type, raw = openai_reply(reply, bool(data.get("stream")))
-        self._raw(200, raw, content_type)
+        self._raw(200, raw, content_type, {"X-Chat-Route": "local"})
         return True
 
     def _lemonade_chat(self, body, content_type, reason):
         log(f"chat route=lemonade fallback reason={reason}")
-        self._stream(self._proxy("/v1/chat/completions", body, content_type))
+        extra = {"X-Chat-Route": "lemonade"}
+        if reason:
+            extra["X-Chat-Route-Reason"] = str(reason).encode("ascii", "replace").decode()[:180]
+        self._stream(self._proxy("/v1/chat/completions", body, content_type), extra)
 
     def _chat_via_nanobot(self, body, content_type):
         """Forward one user turn to nanobot; fall back to Lemonade on failure."""
@@ -1051,6 +1057,7 @@ class Handler(BaseHTTPRequestHandler):
                             response.status,
                             raw,
                             response.headers.get("Content-Type") or "application/json",
+                            {"X-Chat-Route": "nanobot"},
                         )
                         log(f"POST {self.path} {response.status} nanobot non-stream {len(raw)}b")
                     finally:
@@ -1204,11 +1211,12 @@ class Handler(BaseHTTPRequestHandler):
                 data = {}
             if vision.is_vision_turn(data, had_image):
                 log(f"chat route=lemonade vision skip_nanobot had_image={had_image}")
-                self._stream(self._proxy(path, body, content_type))
+                self._stream(self._proxy(path, body, content_type), {"X-Chat-Route": "lemonade-vision"})
             elif cfg.get("nanobot_enabled"):
                 self._chat_via_nanobot(body, content_type)
             else:
-                self._stream(self._proxy(path, body, content_type))
+                log("chat route=lemonade nanobot off")
+                self._stream(self._proxy(path, body, content_type), {"X-Chat-Route": "lemonade"})
             return
 
         if path == "/v1/audio/speech":
