@@ -575,19 +575,37 @@ async function loadConfig(quiet) {
   try {
     const res = await api("GET", "/config");
     const data = JSON.parse(textOf(res.buf) || "{}");
-    const previous = sidecarConfig && sidecarConfig.chat_model;
+    const previous = sidecarConfig && sidecarConfig.nanobot_enabled;
     sidecarConfig = data;
-    if (!quiet || previous !== data.chat_model) {
+    if (!quiet || previous !== data.nanobot_enabled) {
       logApi("GET", "/config", res.status, res.ms, null,
         "nanobot=" + (data.nanobot_enabled ? "oui" : "non")
         + "  hermes=" + (data.hermes_enabled ? "oui" : "non")
-        + "  chat=" + (data.chat_model || "—")
         + "  stt=" + (data.stt_model || "—"));
     }
     return data;
   } catch (err) {
     log("api  GET /config impossible  " + err);
     return null;
+  }
+}
+function isChatModel(name) {
+  const n = String(name || "").toLowerCase();
+  if (!n || n === "rux" || n === "rux-sidecar") return false;
+  return n.indexOf("whisper") < 0 && n.indexOf("kokoro") < 0 && n.indexOf("tts") < 0 && n.indexOf("emotion") < 0;
+}
+async function resolveChatModel() {
+  // Le modèle est celui du serveur OpenAI (Lemonade ou nanobot), pas un nom local.
+  try {
+    const res = await api("GET", "/v1/models");
+    const data = JSON.parse(textOf(res.buf) || "{}");
+    const names = (data.data || []).map((item) => (item && (item.id || item.name)) || item).filter(Boolean);
+    const chat = names.filter(isChatModel);
+    logApi("GET", "/v1/models", res.status, res.ms, null, chat.length + " modèles de chat sur le serveur");
+    return chat[0] || "";
+  } catch (err) {
+    log("api  GET /v1/models impossible  " + err);
+    return "";
   }
 }
 async function askBrain(text, image) {
@@ -614,10 +632,14 @@ async function askBrain(text, image) {
     : phrase;
   const asked = image ? ("photo " + Math.round(image.length / 1024) + " ko, « " + (phrase || "Qu'est-ce que tu vois ?") + " »") : ("« " + phrase.slice(0, 160) + " »");
   const cfg = await loadConfig(true);
-  const model = (cfg && cfg.chat_model) || "";
   const payload = {stream: false, messages: [{role: "user", content: content}]};
-  if (model) payload.model = model;
-  log("api  modèle " + (model || "(EMO_CHAT_MODEL côté sidecar)") + "  « " + (phrase || "").slice(0, 80) + " »");
+  if (!(cfg && cfg.nanobot_enabled)) {
+    const model = await resolveChatModel();
+    if (model) payload.model = model;
+    log("api  serveur de chat  " + (model || "(liste vide)"));
+  } else {
+    log("api  serveur de chat  nanobot (son modèle, pas celui du sidecar)");
+  }
   let chat;
   try {
     chat = await api("POST", "/v1/chat/completions", payload);

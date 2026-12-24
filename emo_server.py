@@ -82,70 +82,10 @@ DEFAULTS = {
 
 
 def env(name):
-    refresh_env_file()
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return DEFAULTS[name]
     return raw.strip()
-
-
-_env_file_state = {"path": None, "mtime": None}
-
-
-def _env_file_path():
-    """Fichier .env à relire, s'il est visible par le processus.
-
-    Docker ne charge env_file qu'au démarrage du conteneur. Le montage
-    ./.env:/app/.env (voir docker-compose.yml) permet de prendre un changement
-    sans recréer le conteneur.
-    """
-    explicit = os.environ.get("SIDECAR_ENV_FILE", "").strip()
-    if explicit:
-        return Path(explicit)
-    candidate = Path(__file__).with_name(".env")
-    if candidate.is_file():
-        return candidate
-    return None
-
-
-def refresh_env_file():
-    """Recharge le .env quand sa date change. Les valeurs vides restent vides :
-    env() retombe alors sur DEFAULTS."""
-    path = _env_file_path()
-    if path is None:
-        return
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        return
-    if _env_file_state["path"] == str(path) and _env_file_state["mtime"] == mtime:
-        return
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        print(f".env illisible ({path}): {exc}", flush=True)
-        return
-    applied = 0
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[7:].strip()
-        if "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
-            continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        os.environ[key] = value
-        applied += 1
-    _env_file_state["path"] = str(path)
-    _env_file_state["mtime"] = mtime
-    print(time.strftime("%H:%M:%S"), f".env relu {path} ({applied} clés)", flush=True)
 
 
 def config():
@@ -796,29 +736,6 @@ def kokoro_body(data, cfg):
     return json.dumps(out, ensure_ascii=False).encode()
 
 
-# « rux » est le nom de session nanobot (NANOBOT_SESSION), pas un modèle Lemonade.
-PLACEHOLDER_CHAT_MODELS = {"", "rux", "rux-sidecar"}
-
-
-def lemonade_chat_body(body):
-    """Remplace un nom de modèle fictif par EMO_CHAT_MODEL avant Lemonade."""
-    try:
-        data = json.loads(body.decode() or "{}")
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return body
-    if not isinstance(data, dict):
-        return body
-    asked = str(data.get("model") or "").strip()
-    if asked.lower() not in PLACEHOLDER_CHAT_MODELS:
-        return body
-    chosen = config()["chat_model"]
-    if asked == chosen:
-        return body
-    data["model"] = chosen
-    log(f"chat model {chosen} (demandé {asked or 'vide'}, ignoré)")
-    return json.dumps(data, ensure_ascii=False).encode()
-
-
 class Handler(BaseHTTPRequestHandler):
     def _json(self, code, payload):
         # UTF-8, not \u escapes: older app builds decode \u00e9 as "u00e9".
@@ -1054,7 +971,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _lemonade_chat(self, body, content_type, reason):
         log(f"chat route=lemonade fallback reason={reason}")
-        body = lemonade_chat_body(body)
         extra = {"X-Chat-Route": "lemonade"}
         if reason:
             extra["X-Chat-Route-Reason"] = str(reason).encode("ascii", "replace").decode()[:180]
@@ -1295,13 +1211,11 @@ class Handler(BaseHTTPRequestHandler):
                 data = {}
             if vision.is_vision_turn(data, had_image):
                 log(f"chat route=lemonade vision skip_nanobot had_image={had_image}")
-                body = lemonade_chat_body(body)
                 self._stream(self._proxy(path, body, content_type), {"X-Chat-Route": "lemonade-vision"})
             elif cfg.get("nanobot_enabled"):
                 self._chat_via_nanobot(body, content_type)
             else:
                 log("chat route=lemonade nanobot off")
-                body = lemonade_chat_body(body)
                 self._stream(self._proxy(path, body, content_type), {"X-Chat-Route": "lemonade"})
             return
 

@@ -12,9 +12,6 @@ services:
     volumes:
       - models:/models
       - data:/data
-      # Relu à chaque changement (mtime). Sans ce montage, Docker ne lit .env
-      # qu'à la création du conteneur.
-      - ./.env:/app/.env:ro
     restart: unless-stopped
     extra_hosts:
       - "host.docker.internal:host-gateway"
