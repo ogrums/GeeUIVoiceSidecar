@@ -570,17 +570,24 @@ const EMO_FACE = {
   happy: "h0006", sad: "h0010", angry: "h0001", fear: "h0016",
   surprise: "h0046", disgust: "h0033", disgusted: "h0033", neutral: "h0292"
 };
-async function loadConfig() {
+let sidecarConfig = null;
+async function loadConfig(quiet) {
   try {
     const res = await api("GET", "/config");
     const data = JSON.parse(textOf(res.buf) || "{}");
-    logApi("GET", "/config", res.status, res.ms, null,
-      "nanobot=" + (data.nanobot_enabled ? "oui" : "non")
-      + "  hermes=" + (data.hermes_enabled ? "oui" : "non")
-      + "  chat=" + (data.chat_model || "—")
-      + "  stt=" + (data.stt_model || "—"));
+    const previous = sidecarConfig && sidecarConfig.chat_model;
+    sidecarConfig = data;
+    if (!quiet || previous !== data.chat_model) {
+      logApi("GET", "/config", res.status, res.ms, null,
+        "nanobot=" + (data.nanobot_enabled ? "oui" : "non")
+        + "  hermes=" + (data.hermes_enabled ? "oui" : "non")
+        + "  chat=" + (data.chat_model || "—")
+        + "  stt=" + (data.stt_model || "—"));
+    }
+    return data;
   } catch (err) {
     log("api  GET /config impossible  " + err);
+    return null;
   }
 }
 async function askBrain(text, image) {
@@ -606,9 +613,14 @@ async function askBrain(text, image) {
     ? [{type: "text", text: phrase || "Qu'est-ce que tu vois ?"}, {type: "image_url", image_url: {url: image}}]
     : phrase;
   const asked = image ? ("photo " + Math.round(image.length / 1024) + " ko, « " + (phrase || "Qu'est-ce que tu vois ?") + " »") : ("« " + phrase.slice(0, 160) + " »");
+  const cfg = await loadConfig(true);
+  const model = (cfg && cfg.chat_model) || "";
+  const payload = {stream: false, messages: [{role: "user", content: content}]};
+  if (model) payload.model = model;
+  log("api  modèle " + (model || "(EMO_CHAT_MODEL côté sidecar)") + "  « " + (phrase || "").slice(0, 80) + " »");
   let chat;
   try {
-    chat = await api("POST", "/v1/chat/completions", {model: "rux", stream: false, messages: [{role: "user", content: content}]});
+    chat = await api("POST", "/v1/chat/completions", payload);
   } catch (err) {
     log("api  POST /v1/chat/completions impossible  " + err);
     return;
