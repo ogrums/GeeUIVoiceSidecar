@@ -40,15 +40,17 @@ Les balises déjà utilisées par l'app (`[move:forward]`, `[light:purple]`, `[p
 
 Ouvrir `http://<hôte>:13306/robot/sim` pendant que le sidecar tourne.
 
-La page se connecte comme le robot (`ws://<hôte>/robot`), affiche le visage, l'antenne, la phrase, et le journal du bus (`face`, `motion`, `light`, `ears`, `speech`). Les déplacements `forward`, `back` et `home` demandent « Je peux y aller ? ». En charge, ils sont refusés.
+La page se connecte comme le robot (`ws://<hôte>/robot`). L'écran est le shader **RuxFace** (dépôt `ogrums/RuxFace`, table `hNNNN`), pas les clips GeeUI et pas des yeux dessinés en CSS. Le corps est un **schéma 3D**, pas un scan : l'antenne prend la couleur de `light`, les oreilles tournent avec `antenna` (repos à 15°), les jambes font un pas sur `forward` / `back` pendant `duration_ms` (1,2 s si la durée est absente). `stop` fige la marche. `home` arrête les jambes et fait pivoter le corps d'un tour pour revenir face à la caméra. `photo` est un flash blanc, pas l'obturateur complet.
 
-Les boutons de droite font `POST /robot/command` et `POST /robot/speak`. Le sidecar renvoie la commande sur le WebSocket, donc le panneau de gauche la reçoit comme le vrai robot. `delivered` vaut le nombre de robots connectés.
+Les fichiers `/robot/face.js` et `/robot/body.js` sont servis par le même port. Pas de three.js : le rendu tient dans le navigateur, y compris hors ligne sur le LAN.
+
+Les déplacements `forward`, `back` et `home` demandent « Je peux y aller ? ». En charge, ils sont refusés. Les boutons de droite font `POST /robot/command` et `POST /robot/speak`. Le sidecar renvoie la commande sur le WebSocket, donc le panneau de gauche la reçoit comme le vrai robot. `delivered` vaut le nombre de robots connectés.
 
 Une action inconnue répond 400 et n'est pas envoyée. Si `ROBOT_WS_TOKEN` est défini, la page et ces POST doivent envoyer le même jeton.
 
 ## Branchement
 
-- Sidecar : `robot_channel.maybe_upgrade` est appelé au début de `Handler._get`. `GET /robot/sim` sert le simulateur, `POST /robot/command` et `POST /robot/speak` poussent une commande vers les robots connectés.
+- Sidecar : `robot_channel.maybe_upgrade` est appelé au début de `Handler._get`. `GET /robot/sim` sert le simulateur, `GET /robot/face.js` et `GET /robot/body.js` servent le visage et le corps, `POST /robot/command` et `POST /robot/speak` poussent une commande vers les robots connectés.
 - App : [client/kotlin/RobotChannel.kt](../client/kotlin/RobotChannel.kt) se copie dans `voice-core` (`com.geeui.voice.bus`). OkHttp garde le socket et appelle `interpretFrame` / `applyOrder`.
 
 ## Cahier de test
@@ -72,6 +74,7 @@ Exécuté par `python -m unittest test_robot_channel.py`.
 | 13 | `ROBOT_WS_TOKEN=secret` | sans jeton : 401 ; avec `X-Robot-Token: secret` : 101 |
 | 14 | `GET /robot` sans `Upgrade` | 426 |
 | 15 | `relay_tags("[move:forward]")` | le robot reçoit `action: motor`, `needs_confirm: true` |
+| 16 | `GET /robot/face.js` et `GET /robot/body.js` | 200 ; le shader (`gl_FragColor`, `RuxFace`) et le corps (`RuxBody`, oreilles) |
 
 Côté Kotlin (non exécuté ici, pas de JDK Android dans cet environnement) : `interpretFrame` + `applyOrder` sur un `RecordingBus`.
 

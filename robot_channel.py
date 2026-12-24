@@ -25,6 +25,8 @@ from urllib.parse import parse_qs, urlparse
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PATH = "/robot"
 SIM_PATH = "/robot/sim"
+FACE_JS = "/robot/face.js"
+BODY_JS = "/robot/body.js"
 COMMAND_PATH = "/robot/command"
 SPEAK_PATH = "/robot/speak"
 MAX_PAYLOAD = 65536
@@ -387,11 +389,15 @@ def _reject(handler, code, payload):
 def maybe_http(handler, method, body=b""):
     """Simulator page and command injection. True if this request is finished."""
     path = handler.path.split("?", 1)[0]
-    if method == "OPTIONS" and path in (SIM_PATH, COMMAND_PATH, SPEAK_PATH):
+    if method == "OPTIONS" and path in (SIM_PATH, FACE_JS, BODY_JS, COMMAND_PATH, SPEAK_PATH):
         _cors(handler, 204, b"")
         return True
     if method == "GET" and path == SIM_PATH:
         _cors(handler, 200, _sim_page(), "text/html; charset=utf-8")
+        return True
+    if method == "GET" and path in (FACE_JS, BODY_JS):
+        filename = "robot_face.js" if path == FACE_JS else "robot_body.js"
+        _cors(handler, 200, _static(filename), "text/javascript; charset=utf-8")
         return True
     if method == "POST" and path in (COMMAND_PATH, SPEAK_PATH):
         if not _authorized(handler):
@@ -425,7 +431,11 @@ def maybe_http(handler, method, body=b""):
 
 
 def _sim_page():
-    return Path(__file__).with_name("robot_sim.html").read_bytes()
+    return _static("robot_sim.html")
+
+
+def _static(name):
+    return Path(__file__).with_name(name).read_bytes()
 
 
 def _cors(handler, code, payload, content_type="application/json; charset=utf-8"):
@@ -461,20 +471,11 @@ def maybe_upgrade(handler, log=print):
         _reject(handler, 400, {"error": "Sec-WebSocket-Key manquant"})
         return True
     accept = accept_key(key)
-    handshake = (
-        "HTTP/1.1 101 Switching Protocols\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        f"Sec-WebSocket-Accept: {accept}\r\n"
-        "\r\n"
-    ).encode("ascii")
-    handler.wfile.write(handshake)
-    handler.wfile.flush()
-    _serve(handler, log)
+    _serve(handler, log, accept)
     return True
 
 
-def _serve(handler, log):
+def _serve(handler, log, accept):
     client_id = f"{handler.client_address[0]}:{handler.client_address[1]}"
     write_lock = threading.Lock()
 
@@ -485,8 +486,18 @@ def _serve(handler, log):
             handler.wfile.flush()
 
     hub.add(client_id, send_text)
-    log(f"robot ws open {client_id}")
     try:
+        handshake = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n"
+            "\r\n"
+        ).encode("ascii")
+        with write_lock:
+            handler.wfile.write(handshake)
+            handler.wfile.flush()
+        log(f"robot ws open {client_id}")
         while True:
             opcode, data = read_frame(handler.rfile)
             if opcode == 0x8:

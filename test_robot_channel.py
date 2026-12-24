@@ -25,6 +25,19 @@ def _read_http_head(sock):
     return head.decode("iso-8859-1"), rest
 
 
+def _get(port, path):
+    sock = socket.create_connection(("127.0.0.1", port), timeout=3)
+    sock.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode())
+    head, rest = _read_http_head(sock)
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        rest += chunk
+    sock.close()
+    return head, rest
+
+
 def _open_client(port, token=None, path="/robot"):
     sock = socket.create_connection(("127.0.0.1", port), timeout=3)
     key = "dGhlIHNhbXBsZSBub25jZQ=="
@@ -221,7 +234,11 @@ class LiveSocketTest(unittest.TestCase):
             rest += chunk
         page.close()
         self.assertIn("200", head.split("\r\n", 1)[0])
-        self.assertIn("RUX simulé", rest.decode("utf-8"))
+        page_text = rest.decode("utf-8")
+        self.assertIn("RUX simulé", page_text)
+        self.assertIn("/robot/face.js", page_text)
+        self.assertIn("/robot/body.js", page_text)
+        self.assertIn("RuxFace", page_text)
 
         sock, _, pending = _open_client(self.port)
         self.addCleanup(sock.close)
@@ -249,6 +266,18 @@ class LiveSocketTest(unittest.TestCase):
         posted, _ = _read_http_head(push)
         push.close()
         self.assertIn("400", posted.split("\r\n", 1)[0])
+
+    def test_face_and_body_scripts(self):
+        face = _get(self.port, "/robot/face.js")
+        self.assertIn("200", face[0].split("\r\n", 1)[0])
+        face_body = face[1]
+        self.assertIn(b"gl_FragColor", face_body)
+        self.assertIn(b"RuxFace", face_body)
+        self.assertIn(b"h0006", face_body)
+        body = _get(self.port, "/robot/body.js")
+        self.assertIn("200", body[0].split("\r\n", 1)[0])
+        self.assertIn(b"RuxBody", body[1])
+        self.assertIn("oreilles".encode(), body[1])
 
 
 _last_frame_masked = 0
