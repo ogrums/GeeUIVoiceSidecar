@@ -40,9 +40,18 @@ Les balises déjà utilisées par l'app (`[move:forward]`, `[light:purple]`, `[p
 
 Ouvrir `http://<hôte>:13306/robot/sim` pendant que le sidecar tourne.
 
-La page se connecte comme le robot (`ws://<hôte>/robot`). L'écran est le shader **RuxFace** (dépôt `ogrums/RuxFace`, table `hNNNN`), pas les clips GeeUI et pas des yeux dessinés en CSS. Le corps est un **schéma 3D**, pas un scan : l'antenne prend la couleur de `light`, les oreilles tournent avec `antenna` (repos à 15°), les jambes font un pas sur `forward` / `back` pendant `duration_ms` (1,2 s si la durée est absente). `stop` fige la marche. `home` arrête les jambes et fait pivoter le corps d'un tour pour revenir face à la caméra. `photo` est un flash blanc, pas l'obturateur complet.
+La page se connecte comme le robot (`ws://<hôte>/robot`). L'écran est le shader **RuxFace** (dépôt `ogrums/RuxFace`, table `hNNNN`). Le corps reprend la silhouette du RUX (tête ronde, oreilles latérales, jambes, semelles rouges). Ce n'est pas un scan, et three.js n'y changerait rien sans un fichier glTF : il apporterait surtout un chargeur de modèle, des ombres et un graphe de scène. La lumière `antenna` allume le bandeau des oreilles. Les oreilles tournent avec `antenna` (repos à 15°). Les jambes plient sur `forward` / `back` pendant `duration_ms` (1,2 s si la durée est absente). `stop` fige la marche. `home` arrête les jambes et fait pivoter le corps d'un tour. `photo` est un flash blanc.
 
-Les fichiers `/robot/face.js` et `/robot/body.js` sont servis par le même port. Pas de three.js : le rendu tient dans le navigateur, y compris hors ligne sur le LAN.
+Le panneau « Micro, caméra, cerveau » appelle les mêmes routes que l'application :
+
+- `POST /v1/audio/transcriptions` (WAV 16 kHz) puis l'émotion renvoyée
+- `POST /hermes/intent` (et `POST /hermes/tasks` seulement si la case est cochée)
+- `POST /v1/chat/completions` avec `stream: false`, ou une photo `image_url` en JPEG
+- `POST /v1/audio/speech` si « lire la réponse » est coché
+
+Le journal préfixe `api` ces appels (statut, durée, en-tête `X-Chat-Route` : `nanobot`, `lemonade`, `lemonade-vision` ou `local`) et `bus` ce que le robot exécute. Les balises `[move:forward]`, `[light:purple]`, `[photo]`, … de la réponse sont renvoyées sur le WebSocket, avec la même confirmation que les boutons.
+
+Les fichiers `/robot/face.js` et `/robot/body.js` sont servis par le même port. Pas de CDN.
 
 Les déplacements `forward`, `back` et `home` demandent « Je peux y aller ? ». En charge, ils sont refusés. Les boutons de droite font `POST /robot/command` et `POST /robot/speak`. Le sidecar renvoie la commande sur le WebSocket, donc le panneau de gauche la reçoit comme le vrai robot. `delivered` vaut le nombre de robots connectés.
 

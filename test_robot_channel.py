@@ -239,6 +239,8 @@ class LiveSocketTest(unittest.TestCase):
         self.assertIn("/robot/face.js", page_text)
         self.assertIn("/robot/body.js", page_text)
         self.assertIn("RuxFace", page_text)
+        self.assertIn("/v1/chat/completions", page_text)
+        self.assertIn("/v1/audio/transcriptions", page_text)
 
         sock, _, pending = _open_client(self.port)
         self.addCleanup(sock.close)
