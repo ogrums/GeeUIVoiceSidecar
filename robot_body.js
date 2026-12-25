@@ -1,6 +1,6 @@
-/* Corps schématique (pas un scan du RUX).
-   L'antenne s'allume, les oreilles tournent, les jambes marchent.
-   L'écran est la texture RuxFace. */
+/* Silhouette du RUX Letianpai (plastique clair, tête ronde, oreilles latérales,
+   pieds à semelle rouge). Pas un scan, pas three.js : l'écran est la texture RuxFace.
+   La lumière « antenne » est le bandeau des oreilles, comme sur le robot. */
 (function (root) {
   const COLORS = {
     red: [0.88, 0.36, 0.29],
@@ -13,13 +13,12 @@
     cyan: [0.43, 0.82, 0.82],
     black: [0.14, 0.14, 0.14]
   };
-  const CHASSIS = [0.24, 0.21, 0.18];
-  const HEAD = [0.30, 0.26, 0.22];
-  const EAR = [0.18, 0.16, 0.14];
-  const LEG = [0.17, 0.15, 0.13];
-  const FOOT = [0.11, 0.10, 0.09];
-  const POLE = [0.22, 0.20, 0.17];
-  const NECK = [0.20, 0.18, 0.16];
+  const PLASTIC = [0.93, 0.93, 0.90];
+  const JOINT = [0.20, 0.20, 0.22];
+  const SOLE = [0.78, 0.20, 0.16];
+  const BEZEL = [0.75, 0.77, 0.80];
+  const LENS = [0.06, 0.06, 0.07];
+  const DESK = [0.52, 0.38, 0.26];
 
   function id() {
     return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -151,6 +150,58 @@
     addBox(pos, nrm, sx, sy, sz);
     return { pos: pos, nrm: nrm };
   }
+  function addCylinder(pos, nrm, radius, length, axis, slices) {
+    slices = slices || 20;
+    const h = length / 2;
+    function put(p, n) {
+      let x = p[0], y = p[1], z = p[2], nx = n[0], ny = n[1], nz = n[2];
+      if (axis === "x") { const a = x; x = y; y = a; const b = nx; nx = ny; ny = b; }
+      else if (axis === "z") { const a = y; y = z; z = a; const b = ny; ny = nz; nz = b; }
+      pos.push(x, y, z);
+      nrm.push(nx, ny, nz);
+    }
+    for (let i = 0; i < slices; i++) {
+      const a0 = i / slices * Math.PI * 2;
+      const a1 = (i + 1) / slices * Math.PI * 2;
+      const c0 = Math.cos(a0), s0 = Math.sin(a0), c1 = Math.cos(a1), s1 = Math.sin(a1);
+      const ring = [
+        [[radius * c0, -h, radius * s0], [c0, 0, s0]],
+        [[radius * c1, -h, radius * s1], [c1, 0, s1]],
+        [[radius * c1, h, radius * s1], [c1, 0, s1]],
+        [[radius * c0, h, radius * s0], [c0, 0, s0]]
+      ];
+      for (const k of [0, 1, 2, 0, 2, 3]) put(ring[k][0], ring[k][1]);
+      put([0, h, 0], [0, 1, 0]); put([radius * c0, h, radius * s0], [0, 1, 0]); put([radius * c1, h, radius * s1], [0, 1, 0]);
+      put([0, -h, 0], [0, -1, 0]); put([radius * c1, -h, radius * s1], [0, -1, 0]); put([radius * c0, -h, radius * s0], [0, -1, 0]);
+    }
+  }
+  function addTorus(pos, nrm, ringR, tubeR, major, minor) {
+    major = major || 28;
+    minor = minor || 12;
+    function at(a, b) {
+      const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
+      return {
+        p: [(ringR + tubeR * cb) * ca, (ringR + tubeR * cb) * sa, tubeR * sb],
+        n: [cb * ca, cb * sa, sb]
+      };
+    }
+    for (let i = 0; i < major; i++) {
+      const a0 = i / major * Math.PI * 2, a1 = (i + 1) / major * Math.PI * 2;
+      for (let j = 0; j < minor; j++) {
+        const b0 = j / minor * Math.PI * 2, b1 = (j + 1) / minor * Math.PI * 2;
+        const q = [at(a0, b0), at(a1, b0), at(a1, b1), at(a0, b1)];
+        for (const k of [0, 1, 2, 0, 2, 3]) {
+          pos.push(q[k].p[0], q[k].p[1], q[k].p[2]);
+          nrm.push(q[k].n[0], q[k].n[1], q[k].n[2]);
+        }
+      }
+    }
+  }
+  function meshOf(build) {
+    const pos = [], nrm = [];
+    build(pos, nrm);
+    return { pos: pos, nrm: nrm };
+  }
 
   const BODY_VS = [
     "attribute vec3 aPos;",
@@ -252,19 +303,21 @@
     const bodyProg = program(BODY_VS, BODY_FS);
     const screenProg = program(SCREEN_VS, SCREEN_FS);
     const meshes = {
-      ground: gpuMesh(boxMesh(3.4, 0.04, 2.4)),
-      shadow: gpuMesh(boxMesh(0.95, 0.015, 0.72)),
-      body: gpuMesh(boxMesh(0.70, 0.54, 0.48)),
-      neck: gpuMesh(boxMesh(0.22, 0.12, 0.20)),
-      head: gpuMesh(boxMesh(0.78, 0.60, 0.56)),
-      ear: gpuMesh(boxMesh(0.20, 0.34, 0.07)),
-      leg: gpuMesh(boxMesh(0.13, 0.28, 0.14)),
-      foot: gpuMesh(boxMesh(0.16, 0.07, 0.20)),
-      pole: gpuMesh(boxMesh(0.045, 0.28, 0.045))
+      desk: gpuMesh(boxMesh(2.6, 0.08, 1.7)),
+      shadow: gpuMesh(boxMesh(0.72, 0.012, 0.42)),
+      head: gpuMesh(meshOf((p, n) => addSphere(p, n, 0.40, 18, 24))),
+      torso: gpuMesh(meshOf((p, n) => addSphere(p, n, 0.26, 14, 18))),
+      neck: gpuMesh(meshOf((p, n) => addCylinder(p, n, 0.09, 0.12, "y", 16))),
+      bezel: gpuMesh(meshOf((p, n) => addTorus(p, n, 0.31, 0.028, 32, 10))),
+      lens: gpuMesh(meshOf((p, n) => addSphere(p, n, 0.028, 8, 10))),
+      ear: gpuMesh(meshOf((p, n) => addSphere(p, n, 1, 12, 16))),
+      joint: gpuMesh(meshOf((p, n) => addSphere(p, n, 0.055, 8, 10))),
+      thigh: gpuMesh(boxMesh(0.13, 0.24, 0.12)),
+      shin: gpuMesh(boxMesh(0.12, 0.20, 0.11)),
+      foot: gpuMesh(boxMesh(0.22, 0.07, 0.30)),
+      sole: gpuMesh(boxMesh(0.23, 0.022, 0.31)),
+      strip: gpuMesh(boxMesh(0.18, 0.11, 0.025))
     };
-    const bulbRaw = { pos: [], nrm: [] };
-    addSphere(bulbRaw.pos, bulbRaw.nrm, 0.062, 10, 14);
-    meshes.bulb = gpuMesh(bulbRaw);
     const screen = {
       pos: gl.createBuffer(),
       uv: gl.createBuffer(),
@@ -272,8 +325,8 @@
     };
     gl.bindBuffer(gl.ARRAY_BUFFER, screen.pos);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
-      -0.27, -0.27, 0, 0.27, -0.27, 0, 0.27, 0.27, 0,
-      -0.27, -0.27, 0, 0.27, 0.27, 0, -0.27, 0.27, 0
+      -0.255, -0.255, 0, 0.255, -0.255, 0, 0.255, 0.255, 0,
+      -0.255, -0.255, 0, 0.255, 0.255, 0, -0.255, 0.255, 0
     ]), gl.STATIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, screen.uv);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
@@ -307,7 +360,7 @@
     let gaitDir = 0, gaitTime = 0, phase = 0, amp = 0, lean = 0;
     let yaw = 0, yawTarget = 0;
     let flash = 0, clock = 0;
-    let view = look([0.95, 1.22, 2.35], [0, 0.95, 0], [0, 1, 0]);
+    let view = look([0.78, 0.82, 1.72], [0, 0.72, 0], [0, 1, 0]);
 
     function fit() {
       const cssW = canvas.clientWidth || 420;
@@ -355,61 +408,78 @@
         yawTarget = 0;
       }
       flash = Math.max(0, flash - dt * 1.7);
-      const bob = Math.abs(Math.sin(phase * 2)) * 0.02 * amp;
-      const creep = Math.sin(phase) * 0.035 * amp * (gaitDir || lean * -8);
+      const bob = Math.abs(Math.sin(phase * 2)) * 0.018 * amp;
+      const creep = Math.sin(phase) * 0.03 * amp * (gaitDir || 0);
       const rootM = mul(rotY(yaw), mul(rotX(lean), trans(0, bob, creep)));
-      const swing = Math.sin(phase) * 0.5 * amp;
-      const sign = gaitDir || (lean < 0 ? 1 : -1);
-      const hipL = mul(rootM, trans(-0.18, 0.40, 0));
-      const hipR = mul(rootM, trans(0.18, 0.40, 0));
-      const legL = mul(hipL, mul(rotX(-swing * sign), trans(0, -0.14, 0)));
-      const legR = mul(hipR, mul(rotX(swing * sign), trans(0, -0.14, 0)));
+      const stepL = Math.sin(phase) * 0.62 * amp * (gaitDir || 1);
+      const stepR = -stepL;
+      function chain(side, step) {
+        const hip = mul(rootM, trans(side * 0.145, 0.50, 0));
+        const thigh = mul(hip, mul(rotZ(side * 0.10), mul(rotX(step), trans(0, -0.12, 0))));
+        const kneeBend = 0.18 + Math.max(0, step) * 1.05;
+        const shin = mul(thigh, mul(trans(0, -0.12, 0), mul(rotX(-kneeBend), trans(0, -0.10, 0))));
+        const ankle = mul(shin, trans(0, -0.10, 0));
+        const foot = mul(ankle, mul(rotY(side * 0.18), mul(rotX(-(step - kneeBend)), trans(0, -0.045, 0.05))));
+        return { hip: hip, thigh: thigh, shin: shin, foot: foot };
+      }
+      const left = chain(-1, stepL);
+      const right = chain(1, stepR);
       const lift = (ear - 15) * Math.PI / 180;
-      const droop = 0.32 - lift;
-      const head = mul(rootM, trans(0, 1.28, 0));
-      const earL = mul(head, mul(trans(-0.40, 0.06, 0), mul(rotZ(droop), trans(-0.10, 0, 0))));
-      const earR = mul(head, mul(trans(0.40, 0.06, 0), mul(rotZ(-droop), trans(0.10, 0, 0))));
-      const bulb = mul(head, trans(0, 0.48, 0));
-      const lightPos = [bulb[12], bulb[13], bulb[14]];
-      const pulse = lightOn ? 1 + 0.08 * Math.sin(clock * 6) : 1;
-      const sc = id();
-      sc[0] = sc[5] = sc[10] = pulse;
-      const bulbDraw = mul(bulb, sc);
+      const head = mul(rootM, trans(0, 1.02, 0));
+      const headScale = id();
+      headScale[0] = 1.04; headScale[5] = 0.98; headScale[10] = 0.82;
+      const torsoScale = id();
+      torsoScale[0] = 1.15; torsoScale[5] = 0.85; torsoScale[10] = 0.78;
+      const earScale = id();
+      earScale[0] = 0.24; earScale[5] = 0.17; earScale[10] = 0.15;
+      const earL = mul(head, mul(trans(-0.50, 0.02, 0), mul(rotZ(lift * 0.65), earScale)));
+      const earR = mul(head, mul(trans(0.50, 0.02, 0), mul(rotZ(-lift * 0.65), earScale)));
+      const lightPos = [head[12], head[13] + 0.05, head[14] + 0.2];
 
       fit();
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.enable(gl.DEPTH_TEST);
-      gl.clearColor(0.07, 0.065, 0.055, 1);
+      gl.clearColor(0.17, 0.16, 0.15, 1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      const proj = persp(34 * Math.PI / 180, canvas.width / Math.max(1, canvas.height), 0.05, 30);
+      const proj = persp(32 * Math.PI / 180, canvas.width / Math.max(1, canvas.height), 0.05, 30);
       const vp = mul(proj, view);
       gl.useProgram(bodyProg);
       gl.uniform3fv(bLoc.lightPos, lightPos);
       gl.uniform3fv(bLoc.lightColor, lightColor);
       gl.uniform1f(bLoc.lightOn, lightOn ? 1 : 0);
       gl.uniform1f(bLoc.flash, flash);
-      drawBody(meshes.ground, trans(0, -0.02, 0), [0.09, 0.08, 0.07], 0, vp);
-      drawBody(meshes.shadow, mul(rootM, trans(0, 0.012, 0.02)), [0.05, 0.045, 0.04], 0, vp);
-      drawBody(meshes.leg, legL, LEG, 0, vp);
-      drawBody(meshes.leg, legR, LEG, 0, vp);
-      drawBody(meshes.foot, mul(legL, trans(0, -0.16, 0.02)), FOOT, 0, vp);
-      drawBody(meshes.foot, mul(legR, trans(0, -0.16, 0.02)), FOOT, 0, vp);
-      drawBody(meshes.body, mul(rootM, trans(0, 0.67, 0)), CHASSIS, 0, vp);
-      drawBody(meshes.neck, mul(rootM, trans(0, 0.98, 0)), NECK, 0, vp);
-      drawBody(meshes.head, head, HEAD, 0, vp);
-      drawBody(meshes.ear, earL, EAR, 0, vp);
-      drawBody(meshes.ear, earR, EAR, 0, vp);
-      drawBody(meshes.pole, mul(head, trans(0, 0.44, 0)), POLE, 0, vp);
-      const bulbColor = lightOn ? lightColor : [0.16, 0.15, 0.13];
-      drawBody(meshes.bulb, bulbDraw, bulbColor, lightOn ? 1 : 0, vp);
+      const offStrip = lightOn ? lightColor : [0.55, 0.56, 0.58];
+      drawBody(meshes.desk, trans(0, -0.04, 0), DESK, 0, vp);
+      drawBody(meshes.shadow, mul(rootM, trans(0, 0.008, 0.04)), [0.28, 0.20, 0.14], 0, vp);
+      drawBody(meshes.joint, left.hip, JOINT, 0, vp);
+      drawBody(meshes.joint, right.hip, JOINT, 0, vp);
+      drawBody(meshes.thigh, left.thigh, PLASTIC, 0, vp);
+      drawBody(meshes.thigh, right.thigh, PLASTIC, 0, vp);
+      drawBody(meshes.joint, mul(left.thigh, trans(0, -0.12, 0)), JOINT, 0, vp);
+      drawBody(meshes.joint, mul(right.thigh, trans(0, -0.12, 0)), JOINT, 0, vp);
+      drawBody(meshes.shin, left.shin, PLASTIC, 0, vp);
+      drawBody(meshes.shin, right.shin, PLASTIC, 0, vp);
+      drawBody(meshes.foot, left.foot, PLASTIC, 0, vp);
+      drawBody(meshes.foot, right.foot, PLASTIC, 0, vp);
+      drawBody(meshes.sole, mul(left.foot, trans(0, -0.04, 0)), SOLE, 0, vp);
+      drawBody(meshes.sole, mul(right.foot, trans(0, -0.04, 0)), SOLE, 0, vp);
+      drawBody(meshes.torso, mul(mul(rootM, trans(0, 0.64, 0)), torsoScale), PLASTIC, 0, vp);
+      drawBody(meshes.neck, mul(rootM, trans(0, 0.84, 0)), PLASTIC, 0, vp);
+      drawBody(meshes.head, mul(head, headScale), PLASTIC, 0, vp);
+      drawBody(meshes.ear, earL, PLASTIC, 0, vp);
+      drawBody(meshes.ear, earR, PLASTIC, 0, vp);
+      drawBody(meshes.strip, mul(head, mul(trans(-0.52, 0.02, 0.12), rotZ(lift * 0.65))), offStrip, lightOn ? 1 : 0, vp);
+      drawBody(meshes.strip, mul(head, mul(trans(0.52, 0.02, 0.12), rotZ(-lift * 0.65))), offStrip, lightOn ? 1 : 0, vp);
+      drawBody(meshes.bezel, mul(head, trans(0, 0.02, 0.33)), BEZEL, lightOn ? 0.35 : 0, vp);
+      drawBody(meshes.lens, mul(head, trans(0, 0.32, 0.24)), LENS, 0, vp);
 
       gl.useProgram(screenProg);
       gl.uniform1f(sLoc.flash, flash);
       gl.uniform1i(sLoc.tex, 0);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, face.texture);
-      const screenM = mul(head, trans(0, 0.02, 0.285));
+      const screenM = mul(head, trans(0, 0.02, 0.36));
       gl.uniformMatrix4fv(sLoc.mvp, false, mul(vp, screenM));
       gl.bindBuffer(gl.ARRAY_BUFFER, screen.pos);
       gl.enableVertexAttribArray(sLoc.pos);
