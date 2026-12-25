@@ -79,6 +79,7 @@ Les variables vides ou absentes reprennent les défauts de `emo_server.py`. `EMO
 | `NANOBOT_HEAVY_WORDS` | `explique,résume,…` | Mots qui basculent vers le preset lourd |
 | `NANOBOT_HEAVY_CHARS` | `200` | Seuil de caractères pour le preset lourd |
 | `NANOBOT_TIMEOUT` | `120` | Timeout (secondes) des appels nanobot |
+| `NANOBOT_DELEGATE_ON_TAG` | `1` | Si le preset rapide répond `[delegate]` ou un faux appel d'outil, reposer la question au preset lourd |
 | `EMO_AUDIO_ONNX` | *(vide)* ; `/models/emotion2vec_plus_base.onnx` dans l’image | Chemin du modèle ONNX |
 | `EMO_AUDIO_HEAD` | *(vide)* ; `/models/emotion2vec_head.json` dans l’image | Tête de classification JSON |
 | `EMO_AUDIO_MODEL` | `emotion2vec` | Nom exposé dans les réponses |
@@ -113,6 +114,8 @@ Si `NANOBOT_URL` est défini, `/v1/chat/completions` part vers nanobot :
 
 - preset `NANOBOT_FAST` (défaut `rapide`) pour un tour court ;
 - preset `NANOBOT_HEAVY` (défaut `lourd`) si le texte dépasse `NANOBOT_HEAVY_CHARS` ou contient un mot de `NANOBOT_HEAVY_WORDS`.
+- délégation : si le tour est resté sur le preset rapide et que sa réponse contient `[delegate]`, `[delegate:…]`, `[ask_heavy]` ou un faux appel d'outil écrit en texte (`[call:…]`, `[web_search…]`, `[tool_code]`), le sidecar ne transmet pas ce texte. Il repose la même question au preset `lourd` (`/model lourd`, question, `/model rapide`) et renvoie la réponse du lourd. Une seule escalade par tour. `NANOBOT_DELEGATE_ON_TAG=0` désactive ce comportement.
+- en flux, les octets partent dès qu'un événement SSE est complet, sauf un `[` encore ouvert qui pourrait devenir une de ces balises. Si la balise arrive après qu'un début de réponse a déjà été envoyé, ce début ne peut plus être retiré : la balise est enlevée et la réponse du lourd est ajoutée à la suite.
 
 Le sidecar se rabat sur Lemonade lorsque :
 
