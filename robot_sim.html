@@ -209,6 +209,8 @@
       </div>
       <div class="row">
         <label><input id="tts" type="checkbox" checked style="width:auto"> lire la réponse</label>
+        <label><input id="face-auto" type="checkbox" checked style="width:auto"> balises visage auto</label>
+        <label><input id="face-lipsync" type="checkbox" style="width:auto"> bouche par phonèmes</label>
         <label><input id="hermes-go" type="checkbox" style="width:auto"> créer la tâche Hermes si la phrase le demande</label>
       </div>
     </section>
@@ -307,9 +309,12 @@ function ack(id, ok, error) {
 function execute(order) {
   const f = order.fields || {};
   if (order.action === "expression") {
-    if (!/^h\d{4}$/.test(f.code || "")) return false;
-    showFace(f.code);
-    bus("face " + f.code);
+    const hasCode = /^h\d{4}$/.test(f.code || "");
+    const hasParams = f.params && typeof f.params === "object" && Object.keys(f.params).length > 0;
+    if (!hasCode && !hasParams) return false;
+    if (hasCode) showFace(f.code);
+    if (hasParams && stage && stage.setParams) stage.setParams(f.params, f.hold_ms);
+    bus("face " + (hasCode ? f.code : "") + (hasParams ? " " + JSON.stringify(f.params) : ""));
     send(statusBody());
     return true;
   }
@@ -366,6 +371,8 @@ function onCommand(msg) {
     if (typeof msg[key] === "string") fields[key] = key === "text" ? msg[key] : msg[key].toLowerCase();
   }
   if (typeof msg.duration_ms === "number") fields.duration_ms = msg.duration_ms;
+  if (typeof msg.hold_ms === "number") fields.hold_ms = msg.hold_ms;
+  if (msg.params && typeof msg.params === "object" && !Array.isArray(msg.params)) fields.params = msg.params;
   if (typeof msg.angle === "number") fields.angle = msg.angle;
   if (msg.on === false) fields.on = false;
   const confirm = msg.needs_confirm === true || (action === "motor" && CONFIRM.has(fields.cmd));
@@ -450,6 +457,11 @@ const PAD = [
   ["visage repos", {action: "expression", code: "h0059"}],
   ["grand rire", {action: "expression", code: "h0006"}],
   ["écoute", {action: "expression", code: "h0347"}],
+  ["clin d'œil G", {action: "expression", params: {action: "wink_left"}}],
+  ["clin d'œil D", {action: "expression", params: {action: "wink"}}],
+  ["rougir", {action: "expression", params: {blush: 0.85}, hold_ms: 1800}],
+  ["regard G", {action: "expression", params: {lookX: -0.75, lookY: 0}, hold_ms: 1200}],
+  ["œil D fermé", {action: "expression", params: {eyeR: 0}, hold_ms: 900}],
   ["avance", {action: "motor", cmd: "forward", duration_ms: 800}],
   ["recule", {action: "motor", cmd: "back", duration_ms: 800}],
   ["stop", {action: "motor", cmd: "stop"}],
@@ -794,7 +806,95 @@ async function resolveChatModel() {
     return asked;
   }
 }
-function sayLine(text, speed) {
+/** Compute 40 ms RMS speech envelope (0..1) from a 16-bit PCM WAV buffer, or null for MP3/OGG. */
+function wavEnvelope(buf, windowMs) {
+  const win = windowMs || 40;
+  if (!buf || buf.byteLength < 44) return null;
+  const v = new DataView(buf);
+  const tag = (o) => String.fromCharCode(v.getUint8(o), v.getUint8(o + 1), v.getUint8(o + 2), v.getUint8(o + 3));
+  if (tag(0) !== "RIFF" || tag(8) !== "WAVE") return null;
+  let at = 12, fmt = 0, ch = 1, rate = 0, bits = 0;
+  while (at + 8 <= buf.byteLength) {
+    const id = tag(at);
+    const sz = v.getUint32(at + 4, true);
+    const body = at + 8;
+    if (id === "fmt " && body + 16 <= buf.byteLength) {
+      fmt = v.getUint16(body, true); ch = v.getUint16(body + 2, true);
+      rate = v.getUint32(body + 4, true); bits = v.getUint16(body + 14, true);
+    } else if (id === "data") {
+      if (fmt !== 1 || bits !== 16 || rate <= 0) return null;
+      const end = Math.min(buf.byteLength, body + sz);
+      const step = Math.max(1, Math.floor(rate * win / 1000)) * ch * 2;
+      const out = [];
+      for (let off = body; off < end; off += step) {
+        const lim = Math.min(end, off + step);
+        let sum = 0, n = 0;
+        for (let p = off; p + 1 < lim; p += 2 * ch) {
+          const s = v.getInt16(p, true) / 32768;
+          sum += s * s; n++;
+        }
+        const rms = n > 0 ? Math.sqrt(sum / n) : 0;
+        const db = rms > 1e-9 ? 20 * Math.log10(rms) : -120;
+        out.push(Math.max(0, Math.min(1, (db - (-42)) / ((-10) - (-42)))));
+      }
+      return out;
+    }
+    at = body + sz + (sz & 1);
+  }
+  return null;
+}
+
+/** Ask the sidecar for timed face cues and optional phoneme mouth shapes. */
+async function fetchFacePlan(rawText, envelope, durationMs) {
+  const autoMarkup = document.getElementById("face-auto") ? document.getElementById("face-auto").checked : true;
+  const lipsync = document.getElementById("face-lipsync") ? document.getElementById("face-lipsync").checked : false;
+  try {
+    const body = { text: rawText, auto_markup: autoMarkup, lipsync: lipsync, lang: "fr-fr" };
+    if (envelope && envelope.length) { body.envelope = envelope; body.window_ms = 40; }
+    if (durationMs > 0) body.duration_ms = Math.round(durationMs);
+    const res = await api("POST", "/robot/face_plan", body);
+    if (res.status !== 200) return null;
+    return JSON.parse(textOf(res.buf) || "null");
+  } catch (err) {
+    return null;
+  }
+}
+
+/** Play timed face cues and mouth shapes (or fallback RMS envelope) synced to an HTMLAudioElement. */
+function driveFaceWithAudio(player, plan, envelope) {
+  if (!stage) return () => {};
+  const cues = (plan && Array.isArray(plan.cues)) ? plan.cues : [];
+  const mouth = (plan && plan.lipsync_mode === "phonemes" && Array.isArray(plan.mouth)) ? plan.mouth : [];
+  let cueIdx = 0, mouthIdx = 0, raf = 0, stopped = false;
+  const tick = () => {
+    if (stopped) return;
+    const ms = (player.currentTime || 0) * 1000 + 50;
+    while (cueIdx < cues.length && cues[cueIdx].at_ms <= ms) {
+      const c = cues[cueIdx++];
+      if (c.code) showFace(c.code);
+      if (c.params && stage.setParams) stage.setParams(c.params, c.hold_ms);
+      log("face  cue @" + c.at_ms + "ms  " + (c.tag || JSON.stringify(c.params || c.code)));
+    }
+    if (mouth.length) {
+      while (mouthIdx < mouth.length && mouth[mouthIdx].at_ms <= ms) {
+        const m = mouth[mouthIdx++];
+        if (m.params && stage.setParams) stage.setParams(m.params, 0);
+      }
+    } else if (envelope && envelope.length && stage.setLevel) {
+      const idx = Math.floor(ms / 40);
+      if (idx >= 0 && idx < envelope.length) stage.setLevel(envelope[idx], 160);
+    }
+    raf = requestAnimationFrame(tick);
+  };
+  raf = requestAnimationFrame(tick);
+  return () => {
+    stopped = true;
+    cancelAnimationFrame(raf);
+    if (stage.setLevel) stage.setLevel(0, 80);
+  };
+}
+
+function sayLine(text, speed, rawReply) {
   const say = String(text || "").trim();
   if (say) {
     sayEl.textContent = say;
@@ -803,16 +903,23 @@ function sayLine(text, speed) {
   if (!say || !document.getElementById("tts").checked) return Promise.resolve();
   const body = {model: "tts-1", input: say, voice: "ff_siwis"};
   if (speed && Math.abs(speed - 1) > 0.015) body.speed = Math.round(speed * 1000) / 1000;
-  return api("POST", "/v1/audio/speech", body).then((speech) => {
+  return api("POST", "/v1/audio/speech", body).then(async (speech) => {
     if ((speech.ctype || "").indexOf("audio/") !== 0 || speech.status >= 300) {
       logApi("POST", "/v1/audio/speech", speech.status, speech.ms, speech.route, textOf(speech.buf).slice(0, 180));
       return;
     }
     logApi("POST", "/v1/audio/speech", speech.status, speech.ms, speech.route, "audio " + speech.buf.byteLength + " o");
+    const env = wavEnvelope(speech.buf, 40);
+    const plan = await fetchFacePlan(rawReply || say, env, env ? env.length * 40 : 0);
+    if (plan) {
+      log("face  plan " + plan.lipsync_mode + "  cues=" + plan.cues.length + "  mouth=" + plan.mouth.length);
+    }
     const url = URL.createObjectURL(new Blob([speech.buf], {type: speech.ctype}));
     return new Promise((resolve) => {
       const player = new Audio(url);
-      const done = () => { URL.revokeObjectURL(url); resolve(); };
+      let stopDrive = () => {};
+      const done = () => { stopDrive(); URL.revokeObjectURL(url); resolve(); };
+      player.onplay = () => { stopDrive = driveFaceWithAudio(player, plan, env); };
       player.onended = done;
       player.onerror = done;
       player.play().catch(done);
@@ -901,7 +1008,7 @@ async function react(reply, failed) {
   else if (!tags.length) log("api  aucune balise [move:] [light:] [photo] [home] [volume:]");
   const fused = fuseEmotion(parsed.emotion, parsed.tagged);
   applyReaction(fused.emotion, parsed.face);
-  if (say) await sayLine(say, prosodySpeed(fused.emotion, fused.score));
+  if (say) await sayLine(say, prosodySpeed(fused.emotion, fused.score), reply);
   if (tags[0]) await act(tags[0]);
 }
 let micStop = null;

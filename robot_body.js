@@ -508,6 +508,8 @@
     return {
       setTag: function (code) { return face.setTag(code); },
       setEmotion: function (name) { face.setEmotion(name); },
+      setParams: function (params, holdMs) { face.setParams(params, holdMs); },
+      setLevel: function (lvl, holdMs) { face.setLevel(lvl, holdMs); },
       setLight: function (on, color) {
         lightOn = !!on;
         if (on && COLORS[color]) lightColor = COLORS[color].slice();
