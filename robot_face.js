@@ -107,6 +107,7 @@ window.RuxFace = (function () {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
     const target = base();
+    const presetTarget = base();
     const cur = base();
     const vel = new Float32Array(N);
     const work = new Float32Array(N);
@@ -115,21 +116,96 @@ window.RuxFace = (function () {
     let time = 0, presetSince = 0, burst = false;
     let nextBlink = 1.5, blinkStart = -1, blinkDur = 0.16;
     let nextSac = 1, sacX = 0, sacY = 0, sacTX = 0, sacTY = 0;
-    let level = 0, syl = 0, sylDur = 0.2, sylAmp = 0.5, sylPause = 0;
+    let level = 0, extLevel = 0, extLevelUntil = -1, syl = 0, sylDur = 0.2, sylAmp = 0.5, sylPause = 0;
     let lookX = 0, lookY = 0, useLook = false;
     let label = "repos";
+    // Timed parameter overrides (for hold_ms cues) and short one-shot actions (wink, wink_left, blink).
+    const holds = new Map();
+    let oneShot = null;
+    const PARAM_INDEX = {
+      eyeL: EYE_L, eyeR: EYE_R, lookX: LOOK_X, lookY: LOOK_Y, pupil: PUPIL,
+      eyeW: EYE_W, eyeH: EYE_H, happy: HAPPY, brows: BROWS,
+      mouthOpen: MOUTH_OPEN, mouthSmile: MOUTH_SMILE, mouthW: MOUTH_W,
+      tears: TEARS, blush: BLUSH, glasses: GLASSES, glow: GLOW, bright: BRIGHT,
+    };
+    const MOUTH_SHAPES = {
+      neutral: { open: 0.0, smile: 0.3, w: 1.0, keepSmile: false },
+      smile: { open: 0.15, smile: 0.85, w: 1.15, keepSmile: false },
+      grin: { open: 0.35, smile: 1.0, w: 1.25, keepSmile: false },
+      o: { open: 0.72, smile: 0.0, w: 0.48, keepSmile: false },
+      sad: { open: 0.05, smile: -0.75, w: 0.78, keepSmile: false },
+      flat: { open: 0.0, smile: 0.0, w: 0.75, keepSmile: false },
+      small: { open: 0.12, smile: 0.1, w: 0.5, keepSmile: false },
+      yawn: { open: 1.0, smile: -0.1, w: 0.6, keepSmile: false },
+      // Viseme shapes: keep the active emotion's smile curvature.
+      closed: { open: 0.02, w: 0.90, keepSmile: true },
+      open: { open: 0.78, w: 1.00, keepSmile: true },
+      wide: { open: 0.24, w: 1.28, keepSmile: true },
+      round: { open: 0.56, w: 0.52, keepSmile: true },
+      fv: { open: 0.12, w: 1.02, keepSmile: true },
+      silence: { open: 0.0, w: 0.95, keepSmile: true },
+    };
     const tagBy = {};
     TAGS.forEach((t) => { tagBy[t.tag] = t; });
     PRESETS.idle(target);
+    presetTarget.set(target);
 
+    /** Apply a named preset and reset any expired parameter holds. */
     function apply(name, look) {
       const key = PRESETS[name] ? name : "idle";
       preset = key; burst = false; presetSince = time;
+      holds.clear();
       const v = base();
       PRESETS[key](v);
       if (look && (look.x || look.y)) { v[LOOK_X] = look.x; v[LOOK_Y] = look.y; useLook = true; lookX = look.x; lookY = look.y; }
       else useLook = false;
+      presetTarget.set(v);
       target.set(v);
+    }
+
+    /** Set an external speech volume level (0..1) for a short window in ms. */
+    function setLevel(lvl, holdMs) {
+      const clamped = Math.max(0, Math.min(1, Number(lvl) || 0));
+      extLevel = clamped;
+      extLevelUntil = time + (Number(holdMs) || 180) / 1000;
+    }
+
+    /** Apply fine RuxFace parameters (eyes, blush, look, mouth/viseme, action) with optional holdMs auto-restore. */
+    function setParams(params, holdMs) {
+      if (!params || typeof params !== "object") return;
+      const holdSec = (typeof holdMs === "number" && holdMs > 0) ? Math.min(10, holdMs / 1000) : 0;
+      if (typeof params.preset === "string" && PRESETS[params.preset]) {
+        apply(params.preset, null);
+      }
+      if (typeof params.mouth === "string") {
+        const shape = MOUTH_SHAPES[params.mouth.toLowerCase()];
+        if (shape) {
+          target[MOUTH_OPEN] = shape.open;
+          target[MOUTH_W] = shape.w;
+          if (!shape.keepSmile && typeof shape.smile === "number") target[MOUTH_SMILE] = shape.smile;
+          if (holdSec > 0) {
+            holds.set(MOUTH_OPEN, time + holdSec);
+            holds.set(MOUTH_W, time + holdSec);
+            if (!shape.keepSmile) holds.set(MOUTH_SMILE, time + holdSec);
+          }
+        }
+      }
+      for (const [k, raw] of Object.entries(params)) {
+        if (k === "level" && typeof raw === "number") { setLevel(raw, holdMs || 180); continue; }
+        const idx = PARAM_INDEX[k];
+        if (idx === undefined || typeof raw !== "number" || !Number.isFinite(raw)) continue;
+        target[idx] = raw;
+        if (holdSec > 0) holds.set(idx, time + holdSec);
+        else holds.delete(idx);
+      }
+      if (typeof params.action === "string") {
+        const act = params.action.toLowerCase();
+        if (act === "wink" || act === "wink_left") {
+          oneShot = { kind: act, start: time, dur: 0.9 };
+        } else if (act === "blink") {
+          blinkStart = time; blinkDur = 0.24;
+        }
+      }
     }
     function setTag(code) {
       const tag = tagBy[String(code || "").toLowerCase()] || null;
@@ -147,6 +223,11 @@ window.RuxFace = (function () {
       const d = Math.max(0, Math.min(0.1, dt));
       time += d;
       const since = time - presetSince;
+      if (holds.size) {
+        for (const [idx, until] of holds.entries()) {
+          if (time >= until) { target[idx] = presetTarget[idx]; holds.delete(idx); }
+        }
+      }
       if (preset === "crying" && since > 2.4 && !burst) { target.set(cryBurst()); burst = true; }
       const w = 9;
       let sd = d;
@@ -164,10 +245,20 @@ window.RuxFace = (function () {
         r[LOOK_X] += 0.18 * Math.sin(time * TAU / 5.2);
         r[LOOK_Y] += 0.08 * Math.sin(time * TAU / 3.7 + 0.8);
       }
-      const winkNow = r[WINK] > 0.01 ? (() => {
+      let winkNow = r[WINK] > 0.01 ? (() => {
         const ph = since % 3.4;
         return r[WINK] * smooth01((ph - 0.3) / 0.15) * (1 - smooth01((ph - 1.7) / 0.2));
       })() : 0;
+      let winkLeftNow = 0;
+      if (oneShot) {
+        const t = time - oneShot.start;
+        if (t > oneShot.dur) { oneShot = null; }
+        else {
+          const env = smooth01(t / 0.15) * (1 - smooth01((t - (oneShot.dur - 0.2)) / 0.2));
+          if (oneShot.kind === "wink") winkNow = Math.max(winkNow, env);
+          if (oneShot.kind === "wink_left") winkLeftNow = Math.max(winkLeftNow, env);
+        }
+      }
       if (time >= nextBlink) {
         blinkStart = time; blinkDur = 0.16 + Math.random() * 0.08;
         nextBlink = time + 2.5 + Math.random() * 3.5;
@@ -183,7 +274,9 @@ window.RuxFace = (function () {
       const ks = 1 - Math.exp(-18 * d);
       sacX += (sacTX - sacX) * ks; sacY += (sacTY - sacY) * ks;
       let sim = 0;
-      if (preset === "speaking") {
+      if (time <= extLevelUntil) {
+        sim = extLevel;
+      } else if (preset === "speaking") {
         if (sylPause > 0) sylPause -= d;
         else {
           syl += d / sylDur;
@@ -230,7 +323,7 @@ window.RuxFace = (function () {
         const lid = side < 0 ? r[EYE_L + 1] : r[EYE_R + 1];
         const browA = side < 0 ? r[EYE_L + 2] : r[EYE_R + 2];
         const browH = side < 0 ? r[EYE_L + 3] : r[EYE_R + 3];
-        const openEye = side > 0 ? eo * (1 - winkNow) : eo;
+        const openEye = side > 0 ? eo * (1 - winkNow) : eo * (1 - winkLeftNow);
         let open = openEye * blink + 0.04 * breath * r[BREATH] * (1 - openEye + 0.1) * smooth01((openEye - 0.12) / 0.2);
         open = Math.max(0, Math.min(1, open));
         const baseU = side < 0 ? 3 : 7;
@@ -287,8 +380,9 @@ window.RuxFace = (function () {
       else if (preset === "cold") { waves = 3; speed = 16; ampBase = 6; }
       put(u, 18, 0, r[MOUTH_TILT] * 9, Math.max(0, Math.min(1, r[MOUTH_WAVE])) * ampBase, waves);
       put(u, 19, (time * speed) % 6283.2, Math.max(0, Math.min(1, r[SPIRAL])), Math.max(0, Math.min(1, r[HEART_EYE])), Math.max(0, Math.min(1, r[WET])));
+      const invL = Math.max(inv, winkLeftNow * 0.8);
       const invR = Math.max(inv, winkNow * 0.8);
-      put(u, 20, 0.16 * (1 - 2.3 * inv), 0.16 * (1 - 2.3 * invR), 0, -0.25 * winkNow);
+      put(u, 20, 0.16 * (1 - 2.3 * invL), 0.16 * (1 - 2.3 * invR), -0.25 * winkLeftNow, -0.25 * winkNow);
       put(u, 21, Math.max(0, Math.min(1, r[XD])), Math.max(0, Math.min(1, r[THINK])), Math.max(0, Math.min(1, r[LOADER])), Math.max(0, Math.min(1, r[ACCENT])));
       put(u, 22, Math.max(0, Math.min(1, r[ANGER])), Math.max(0, Math.min(1, r[SWEAT])), Math.max(0, Math.min(1, r[ORBIT])), Math.max(0, Math.min(1, r[HEARTS])));
       put(u, 23, Math.max(0, Math.min(1, r[SNOW])), Math.max(0, Math.min(1, r[HEAT])), Math.max(0, Math.min(1, r[FINGER_HEART])), Math.max(0, Math.min(1, r[HAND])));
@@ -312,7 +406,7 @@ window.RuxFace = (function () {
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
-    return { setTag, setEmotion, frame, draw, texture: tex, label: () => label };
+    return { setTag, setEmotion, setParams, setLevel, frame, draw, texture: tex, label: () => label };
   }
 
   return { create: create };

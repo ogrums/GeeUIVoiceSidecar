@@ -92,9 +92,13 @@ fun run(bus: RobotBus, order: RobotOrder): Boolean {
     return when (order.action) {
         "expression" -> {
             val code = order.fields["code"]
-            if (code == null || !FACE.matches(code)) false
+            val params = order.fields["params"]
+            val hasCode = code != null && FACE.matches(code)
+            val hasParams = !params.isNullOrBlank()
+            if (!hasCode && !hasParams) false
             else {
-                bus.showFace(code)
+                if (hasCode) bus.showFace(code!!)
+                if (hasParams) bus.showFaceParams(params!!)
                 true
             }
         }

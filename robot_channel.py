@@ -22,6 +22,9 @@ import threading
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import face_lipsync
+import face_tags
+
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PATH = "/robot"
 SIM_PATH = "/robot/sim"
@@ -29,6 +32,7 @@ FACE_JS = "/robot/face.js"
 BODY_JS = "/robot/body.js"
 COMMAND_PATH = "/robot/command"
 SPEAK_PATH = "/robot/speak"
+FACE_PLAN_PATH = "/robot/face_plan"
 MAX_PAYLOAD = 65536
 
 ACTIONS = {"expression", "motor", "light", "antenna", "display", "photo", "volume"}
@@ -77,10 +81,25 @@ def build_command(command_id, action, fields=None):
         raise ProtocolError(f"action inconnue: {action}")
     message = {"type": "command", "id": command_id, "action": action}
     if action == "expression":
-        code = str(fields.get("code") or "").strip().lower()
-        if not FACE.match(code):
+        raw_code = fields.get("code")
+        raw_params = fields.get("params")
+        if raw_code is not None and str(raw_code).strip():
+            code = str(raw_code).strip().lower()
+            if not FACE.match(code):
+                raise ProtocolError("code visage attendu (h0006)")
+            message["code"] = code
+        if raw_params is not None:
+            try:
+                message["params"] = face_tags.validate_face_params(raw_params)
+            except ValueError as exc:
+                raise ProtocolError(str(exc)) from None
+        if "code" not in message and "params" not in message:
             raise ProtocolError("code visage attendu (h0006)")
-        message["code"] = code
+        if fields.get("hold_ms") is not None:
+            hold = _as_int(fields["hold_ms"], "hold_ms")
+            if not 0 <= hold <= 10_000:
+                raise ProtocolError("hold_ms hors limites")
+            message["hold_ms"] = hold
     elif action == "motor":
         cmd = str(fields.get("cmd") or "").strip().lower()
         if cmd not in MOTORS:
@@ -179,8 +198,12 @@ def parse_client(message):
     raise ProtocolError("type inconnu")
 
 
-def tags_to_commands(text):
-    """Turn GeeUIVoice action tags into (action, fields) pairs. Unknown tags are skipped."""
+def tags_to_commands(text, auto_markup=False):
+    """Turn GeeUIVoice action and inline face tags into (action, fields) pairs.
+
+    Unknown or invalid tags are skipped. When auto_markup is True, local rules
+    also add default face tags before extracting expression commands.
+    """
     found = []
     for match in TAG.finditer(text or ""):
         kind = match.group(1)
@@ -197,6 +220,17 @@ def tags_to_commands(text):
             found.append(("photo", {}))
         elif kind == "volume" and arg in VOLUME:
             found.append(("volume", {"cmd": arg}))
+    parsed = face_tags.parse_face_tags(text or "", auto_markup=auto_markup)
+    for cue in parsed["cues"]:
+        fields = {}
+        if "code" in cue:
+            fields["code"] = cue["code"]
+        if "params" in cue:
+            fields["params"] = cue["params"]
+        if "hold_ms" in cue:
+            fields["hold_ms"] = cue["hold_ms"]
+        if fields:
+            found.append(("expression", fields))
     return found
 
 
@@ -322,10 +356,10 @@ class Hub:
         self.broadcast(message)
         return message
 
-    def relay_tags(self, text):
-        """Push one command per recognized action tag. Returns the commands sent."""
+    def relay_tags(self, text, auto_markup=False):
+        """Push one command per recognized action or face tag. Returns the commands sent."""
         sent = []
-        for action, fields in tags_to_commands(text):
+        for action, fields in tags_to_commands(text, auto_markup=auto_markup):
             sent.append(self.send_command(action, **fields))
         return sent
 
@@ -355,6 +389,7 @@ def public_config():
         "robot_ws": True,
         "robot_clients": hub.connected(),
         "robot_token_required": bool(token_required()),
+        "face_lipsync": face_lipsync.lipsync_enabled_by_default(),
     }
 
 
@@ -389,7 +424,7 @@ def _reject(handler, code, payload):
 def maybe_http(handler, method, body=b""):
     """Simulator page and command injection. True if this request is finished."""
     path = handler.path.split("?", 1)[0]
-    if method == "OPTIONS" and path in (SIM_PATH, FACE_JS, BODY_JS, COMMAND_PATH, SPEAK_PATH):
+    if method == "OPTIONS" and path in (SIM_PATH, FACE_JS, BODY_JS, COMMAND_PATH, SPEAK_PATH, FACE_PLAN_PATH):
         _cors(handler, 204, b"")
         return True
     if method == "GET" and path == SIM_PATH:
@@ -399,7 +434,7 @@ def maybe_http(handler, method, body=b""):
         filename = "robot_face.js" if path == FACE_JS else "robot_body.js"
         _cors(handler, 200, _static(filename), "text/javascript; charset=utf-8")
         return True
-    if method == "POST" and path in (COMMAND_PATH, SPEAK_PATH):
+    if method == "POST" and path in (COMMAND_PATH, SPEAK_PATH, FACE_PLAN_PATH):
         if not _authorized(handler):
             _reject(handler, 401, {"error": "jeton robot invalide"})
             return True
@@ -412,12 +447,24 @@ def maybe_http(handler, method, body=b""):
             _reject(handler, 400, {"error": "objet JSON attendu"})
             return True
         try:
+            if path == FACE_PLAN_PATH:
+                plan = face_lipsync.build_face_plan(
+                    data.get("text") or "",
+                    duration_ms=data.get("duration_ms"),
+                    envelope=data.get("envelope"),
+                    window_ms=int(data.get("window_ms") or 40),
+                    lang=str(data.get("lang") or "fr-fr"),
+                    auto_markup=bool(data.get("auto_markup", True)),
+                    lipsync=data.get("lipsync"),
+                )
+                _cors(handler, 200, json.dumps(plan, ensure_ascii=False).encode("utf-8"))
+                return True
             if path == SPEAK_PATH:
                 message = build_speak(data.get("text"), data.get("emotion") or "neutral")
             else:
                 fields = {
                     key: data[key]
-                    for key in ("code", "cmd", "color", "on", "angle", "text", "duration_ms")
+                    for key in ("code", "params", "hold_ms", "cmd", "color", "on", "angle", "text", "duration_ms")
                     if key in data
                 }
                 message = build_command(hub.next_id(), data.get("action"), fields)
