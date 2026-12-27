@@ -84,8 +84,13 @@ DEFAULTS = {
     "NANOBOT_HEAVY": "lourd",
     "NANOBOT_HEAVY_WORDS": (
         "explique,résume,planifie,calcule,compare,écris,traduis,"
-        "pourquoi,recherche,réfléchis,prépare,apprends"
+        "pourquoi,recherche,réfléchis,prépare,apprends,"
+        # Météo : « Quel temps fait-il à Paris ? » restait sur le preset rapide.
+        "quel temps,température,temperature,fera-t-il,pleut,pleuvoir,pluie,météo,meteo"
     ),
+    # 1 = si le preset rapide répond [delegate] (ou un faux appel d'outil en texte),
+    # le sidecar repose la même question au preset lourd. 0 = désactivé.
+    "NANOBOT_DELEGATE_ON_TAG": "1",
     "NANOBOT_HEAVY_CHARS": "200",
     "NANOBOT_TIMEOUT": "120",
     "SIDECAR_ADMIN_KEY": "",
@@ -145,6 +150,7 @@ def config():
         "nanobot_heavy_words": env("NANOBOT_HEAVY_WORDS"),
         "nanobot_heavy_chars": int(env("NANOBOT_HEAVY_CHARS") or "200"),
         "nanobot_timeout": float(env("NANOBOT_TIMEOUT") or "120"),
+        "nanobot_delegate": env("NANOBOT_DELEGATE_ON_TAG").lower() not in ("0", "false", "no", "off"),
         "nanobot_enabled": bool(env("NANOBOT_URL")),
     }
 
@@ -761,6 +767,116 @@ def _nanobot_command(session_id, command, timeout=30):
 
 
 
+# --- délégation rapide -> lourd ---------------------------------------------
+# Gemma (preset rapide) ne sait pas toujours répondre : soit il pose une balise
+# d'escalade [delegate] / [ask_heavy], soit il écrit un faux appel d'outil en
+# texte brut ([call:web_search{…}], [web_search:…], [tool_code]…). Dans les deux
+# cas le sidecar repose la même question au preset lourd, une seule fois.
+_DELEGATE_TAG = re.compile(r"\[\s*(?:delegate|ask_heavy)\b[^\]\n]*\]?", re.IGNORECASE)
+_FAKE_TOOL_CALL = re.compile(
+    r"\[\s*(?:call\s*:|tool_call\b|web_search\b|web_fetch\b|tool_code\b|/tool_code\b)[^\]\n]*\]?",
+    re.IGNORECASE,
+)
+# Début possible d'une de ces balises, reçu à cheval sur deux morceaux du flux.
+_TAG_PREFIXES = (
+    "delegate", "ask_heavy", "call", "tool_call", "web_search", "web_fetch", "tool_code", "/tool_code",
+)
+DELEGATE_FALLBACK_TEXT = "[neutral] Désolé, je n'ai pas réussi à trouver cette information."
+
+
+def delegation_reason(text):
+    """'tag' si la réponse demande le modèle lourd, 'fake_tool' pour un faux appel, sinon None."""
+    if not text:
+        return None
+    if _DELEGATE_TAG.search(text):
+        return "tag"
+    if _FAKE_TOOL_CALL.search(text):
+        return "fake_tool"
+    return None
+
+
+def strip_delegation_markup(text):
+    """Retire les balises [delegate] et les faux appels d'outil d'une réponse finale."""
+    if not text:
+        return text
+    cleaned = _FAKE_TOOL_CALL.sub("", _DELEGATE_TAG.sub("", text))
+    if cleaned == text:
+        return text
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
+def _could_become_delegation(fragment):
+    """True si « [ » + fragment peut encore devenir une balise de délégation."""
+    frag = fragment.lstrip().lower()
+    if not frag:
+        return True
+    for prefix in _TAG_PREFIXES:
+        if prefix.startswith(frag) or frag.startswith(prefix):
+            return True
+    return False
+
+
+def stream_hold_index(text):
+    """Index à partir duquel le texte du flux doit être retenu, ou None.
+
+    On retient une balise de délégation déjà complète, un « [ » pas encore fermé
+    qui peut en devenir une, ou un « [ » final dont la suite n'est pas arrivée.
+    Les autres balises ([happy], [move:…]) ne sont pas retenues.
+    """
+    if not text:
+        return None
+    found = [m.start() for m in (_DELEGATE_TAG.search(text), _FAKE_TOOL_CALL.search(text)) if m]
+    if found:
+        return min(found)
+    index = text.rfind("[")
+    while index != -1:
+        rest = text[index + 1:]
+        if "]" not in rest and "\n" not in rest and _could_become_delegation(rest):
+            return index
+        index = text.rfind("[", 0, index)
+    return None
+
+
+def _sse_complete_length(buffer):
+    """Longueur du préfixe du tampon SSE qui ne contient que des événements complets."""
+    cut = buffer.rfind(b"\n\n")
+    cut_crlf = buffer.rfind(b"\r\n\r\n")
+    if cut_crlf != -1 and cut_crlf + 2 >= cut:
+        return cut_crlf + 4
+    return 0 if cut == -1 else cut + 2
+
+
+def _sse_content_chunk(text, template=None):
+    """Événement SSE portant un morceau de texte."""
+    chunk = {
+        "id": (template or {}).get("id", "rux-sidecar"),
+        "object": "chat.completion.chunk",
+        "created": (template or {}).get("created", int(time.time())),
+        "model": (template or {}).get("model", "rux-sidecar"),
+        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+    }
+    return ("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode()
+
+
+def _sse_first_event(buffer):
+    for line in buffer.split(b"\n"):
+        line = line.strip()
+        if line.startswith(b"data:") and line[5:].strip() not in (b"", b"[DONE]"):
+            try:
+                event = json.loads(line[5:].strip())
+                if isinstance(event, dict):
+                    return event
+            except ValueError:
+                pass
+    return None
+
+
+def _replace_json_content(raw, text):
+    data = json.loads(raw)
+    data["choices"][0]["message"]["content"] = text
+    return json.dumps(data, ensure_ascii=False).encode()
+
+
 _BRACKET_ANN = re.compile(r"\[[^\[\]]*\]|\([^()]*\)")
 _MUSIC_MARK = re.compile(r"[♪♫♬♩🎵🎶]+")
 _NONSPEECH_PUNCT = ".,;:!?-–—•·\'\""
@@ -1108,6 +1224,212 @@ class Handler(BaseHTTPRequestHandler):
             extra["X-Chat-Route-Reason"] = str(reason).encode("ascii", "replace").decode()[:180]
         self._stream(self._proxy("/v1/chat/completions", body, content_type), extra)
 
+    def _nanobot_turn(self, payload):
+        """Envoie un tour à nanobot. Renvoie (réponse, texte, brut).
+
+        En flux, « brut » est le début déjà lu pour écarter une erreur LLM et la
+        réponse reste ouverte. Lève RuntimeError si nanobot échoue.
+        """
+        ok, response = _nanobot_post(payload)
+        if not ok:
+            detail = response
+            if hasattr(response, "read"):
+                try:
+                    detail = f"HTTP {response.status}: {response.read()[:200]!r}"
+                finally:
+                    response.close()
+            raise RuntimeError(f"nanobot_post:{detail}")
+        if not 200 <= response.status < 300:
+            try:
+                detail = response.read()[:200]
+            finally:
+                response.close()
+            raise RuntimeError(f"nanobot_status_{response.status}:{detail!r}")
+        if payload.get("stream"):
+            # Hold the first bytes back until the reply text shows it is not an
+            # LLM error, so we can still fall back to Lemonade.
+            head = b""
+            while True:
+                chunk = response.read1(16384)
+                head += chunk
+                text, done = _sse_text(head)
+                if not chunk or done or len(text.strip()) >= 20:
+                    break
+            if nanobot_error_text(text):
+                response.close()
+                raise RuntimeError(f"nanobot_llm_error:{text.strip()[:120]}")
+            return response, text, head
+        try:
+            raw = response.read()
+        finally:
+            response.close()
+        try:
+            reply = json.loads(raw)["choices"][0]["message"].get("content") or ""
+        except (ValueError, KeyError, IndexError, TypeError):
+            reply = ""
+        if nanobot_error_text(reply):
+            raise RuntimeError(f"nanobot_llm_error:{reply.strip()[:120]}")
+        return response, reply, raw
+
+    def _send_nanobot_json(self, response, raw, text, clean):
+        """Renvoie une réponse JSON de nanobot, en retirant les balises de délégation si demandé."""
+        if clean:
+            stripped = strip_delegation_markup(text)
+            if stripped != text:
+                if not re.sub(r"\[[^\]]*\]", "", stripped).strip():
+                    stripped = DELEGATE_FALLBACK_TEXT
+                raw = _replace_json_content(raw, stripped)
+        self._raw(
+            response.status,
+            raw,
+            response.headers.get("Content-Type") or "application/json",
+            {"X-Chat-Route": "nanobot"},
+        )
+        log(f"POST {self.path} {response.status} nanobot non-stream {len(raw)}b")
+
+    def _begin_sse(self, status, content_type):
+        self.send_response(status)
+        if content_type:
+            self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Chat-Route", "nanobot")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+    def _write_chunk(self, data):
+        if data:
+            self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+            self.wfile.flush()
+
+    def _finish_sse(self, seen_done):
+        if not seen_done:
+            self._write_chunk(b"data: [DONE]\n\n")
+            log("nanobot stream ended without [DONE]; appended")
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+    def _relay_filtered_stream(self, response, head, detect_delegation):
+        """Relaie un flux SSE en surveillant les balises de délégation.
+
+        Tant qu'aucune balise suspecte n'est ouverte, les octets SSE d'origine
+        partent dès qu'un événement est complet : le premier texte n'est pas
+        retardé. Dès qu'un « [ » peut devenir [delegate] ou un faux appel
+        d'outil, la suite est retenue jusqu'à la fermeture de la balise.
+
+        detect_delegation : vrai pour le preset rapide. Si une balise de
+        délégation arrive avant tout envoi, rien n'est transmis et la fonction
+        renvoie 'delegate'. Si elle arrive après, elle est retirée et la
+        fonction renvoie 'late' sans terminer le flux, pour que l'appelant
+        ajoute la réponse du preset lourd. Sinon renvoie 'sent'.
+        """
+        raw = head
+        sent = 0
+        emitted = 0
+        started = False
+        eof = False
+        synthesized = False
+        status = response.status
+        ctype = response.headers.get("Content-Type")
+        template = None
+
+        def start():
+            nonlocal started
+            if not started:
+                self._begin_sse(status, ctype)
+                started = True
+
+        def drain_rest():
+            nonlocal raw, eof
+            while not eof:
+                chunk = response.read1(16384)
+                if not chunk:
+                    eof = True
+                else:
+                    raw += chunk
+
+        try:
+            while True:
+                complete = len(raw) if eof else _sse_complete_length(raw)
+                text, done = _sse_text(raw[:complete])
+                if template is None:
+                    template = _sse_first_event(raw)
+                if detect_delegation and delegation_reason(text):
+                    if not started:
+                        return "delegate", text, started
+                    log("nanobot delegation tag arrived after stream started; escalating late")
+                    drain_rest()
+                    text, _done = _sse_text(raw)
+                    rest = strip_delegation_markup(text)[emitted:]
+                    if rest:
+                        self._write_chunk(_sse_content_chunk(rest, template))
+                    return "late", text, started
+                hold = stream_hold_index(text)
+                if hold is None and not synthesized and strip_delegation_markup(text) == text:
+                    if complete > sent:
+                        start()
+                        self._write_chunk(raw[sent:complete])
+                        sent = complete
+                        emitted = len(text)
+                else:
+                    synthesized = True
+                    safe = text if hold is None else text[:hold]
+                    safe = strip_delegation_markup(safe)
+                    if len(safe) > emitted:
+                        start()
+                        self._write_chunk(_sse_content_chunk(safe[emitted:], template))
+                        emitted = len(safe)
+                if eof:
+                    break
+                chunk = response.read1(16384)
+                if not chunk:
+                    eof = True
+                else:
+                    raw += chunk
+            text, done = _sse_text(raw)
+            if detect_delegation and delegation_reason(text):
+                if not started:
+                    return "delegate", text, started
+                drain_rest()
+                text, done = _sse_text(raw)
+                rest = strip_delegation_markup(text)[emitted:]
+                if rest:
+                    self._write_chunk(_sse_content_chunk(rest, template))
+                return "late", text, started
+            cleaned = strip_delegation_markup(text)
+            if not detect_delegation and cleaned != text and not re.sub(r"\[[^\]]*\]", "", cleaned).strip():
+                cleaned = DELEGATE_FALLBACK_TEXT if not cleaned else cleaned
+                if not re.sub(r"\[[^\]]*\]", "", cleaned).strip():
+                    cleaned = DELEGATE_FALLBACK_TEXT
+            start()
+            if not synthesized and cleaned == text:
+                if len(raw) > sent:
+                    self._write_chunk(raw[sent:])
+            elif len(cleaned) > emitted:
+                self._write_chunk(_sse_content_chunk(cleaned[emitted:], template))
+            self._finish_sse(done or b"data: [DONE]" in raw)
+            return "sent", text, started
+        finally:
+            response.close()
+
+    def _append_heavy_stream(self, response, head):
+        """Ajoute la réponse en flux du preset lourd à un flux déjà commencé."""
+        raw = head
+        try:
+            while True:
+                chunk = response.read1(16384)
+                if not chunk:
+                    break
+                raw += chunk
+        finally:
+            response.close()
+        text, done = _sse_text(raw)
+        cleaned = strip_delegation_markup(text)
+        if not re.sub(r"\[[^\]]*\]", "", cleaned).strip():
+            cleaned = DELEGATE_FALLBACK_TEXT
+        if cleaned:
+            self._write_chunk(_sse_content_chunk(" " + cleaned, _sse_first_event(raw)))
+        self._finish_sse(False)
+
     def _chat_via_nanobot(self, body, content_type):
         """Forward one user turn to nanobot; fall back to Lemonade on failure."""
         cfg = config()
@@ -1144,6 +1466,8 @@ class Handler(BaseHTTPRequestHandler):
         lock = _session_lock(session_id)
         switched = False
         client_started = False
+        delegate_on = cfg["nanobot_delegate"]
+        late_stream = False
         with lock:
             try:
                 if heavy:
@@ -1154,58 +1478,58 @@ class Handler(BaseHTTPRequestHandler):
                     f"chat route=nanobot session={session_id} heavy={heavy} "
                     f"stream={stream} chars={len(content)}"
                 )
-                ok, response = _nanobot_post(payload)
-                if not ok:
-                    detail = response
-                    if hasattr(response, "read"):
-                        try:
-                            detail = f"HTTP {response.status}: {response.read()[:200]!r}"
-                        finally:
-                            response.close()
-                    raise RuntimeError(f"nanobot_post:{detail}")
-                if not 200 <= response.status < 300:
-                    try:
-                        detail = response.read()[:200]
-                    finally:
-                        response.close()
-                    raise RuntimeError(f"nanobot_status_{response.status}:{detail!r}")
+                response, text, raw = self._nanobot_turn(payload)
+                escalate = False
                 if stream:
-                    # Hold the first bytes back until the reply text shows it is not an
-                    # LLM error, so we can still fall back to Lemonade.
-                    head = b""
-                    while True:
-                        chunk = response.read1(16384)
-                        head += chunk
-                        text, done = _sse_text(head)
-                        if not chunk or done or len(text.strip()) >= 20:
-                            break
-                    if nanobot_error_text(text):
-                        response.close()
-                        raise RuntimeError(f"nanobot_llm_error:{text.strip()[:120]}")
-                    client_started = True
-                    self._stream_nanobot(response, head)
-                else:
-                    try:
-                        raw = response.read()
-                        try:
-                            reply = json.loads(raw)["choices"][0]["message"].get("content") or ""
-                        except (ValueError, KeyError, IndexError, TypeError):
-                            reply = ""
-                        if nanobot_error_text(reply):
-                            raise RuntimeError(f"nanobot_llm_error:{reply.strip()[:120]}")
+                    if delegate_on and not heavy:
+                        decision, text, _started = self._relay_filtered_stream(response, raw, True)
+                        if decision == "delegate":
+                            escalate = True
+                        elif decision == "late":
+                            escalate = True
+                            late_stream = True
+                            client_started = True
+                        else:
+                            client_started = True
+                    elif delegate_on:
                         client_started = True
-                        self._raw(
-                            response.status,
-                            raw,
-                            response.headers.get("Content-Type") or "application/json",
-                            {"X-Chat-Route": "nanobot"},
-                        )
-                        log(f"POST {self.path} {response.status} nanobot non-stream {len(raw)}b")
-                    finally:
-                        response.close()
+                        self._relay_filtered_stream(response, raw, False)
+                    else:
+                        client_started = True
+                        self._stream_nanobot(response, raw)
+                else:
+                    reason = delegation_reason(text) if delegate_on and not heavy else None
+                    if reason:
+                        escalate = True
+                    else:
+                        client_started = True
+                        self._send_nanobot_json(response, raw, text, delegate_on)
+                if escalate:
+                    reason = delegation_reason(text)
+                    log(
+                        f"chat route=nanobot delegate session={session_id} reason={reason} "
+                        f"stream={stream}"
+                    )
+                    if not _nanobot_command(session_id, f"/model {cfg['nanobot_heavy']}"):
+                        raise RuntimeError("model_switch_heavy_failed")
+                    switched = True
+                    # Une seule escalade par tour : la réponse du lourd n'est jamais ré-escaladée.
+                    response, text, raw = self._nanobot_turn(payload)
+                    client_started = True
+                    if stream and late_stream:
+                        self._append_heavy_stream(response, raw)
+                    elif stream:
+                        self._relay_filtered_stream(response, raw, False)
+                    else:
+                        self._send_nanobot_json(response, raw, text, True)
             except Exception as exc:
                 if client_started:
                     log(f"nanobot chat failed mid-stream: {exc}")
+                    if late_stream:
+                        try:
+                            self._finish_sse(False)
+                        except Exception:
+                            pass
                 else:
                     self._lemonade_chat(body, content_type, str(exc))
             finally:
