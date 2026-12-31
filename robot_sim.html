@@ -774,6 +774,29 @@ function isChatModel(name) {
   if (!n || n === "rux" || n === "rux-sidecar") return false;
   return n.indexOf("whisper") < 0 && n.indexOf("kokoro") < 0 && n.indexOf("tts") < 0 && n.indexOf("emotion") < 0;
 }
+
+async function logNanobotModel(when) {
+  try {
+    const res = await api("GET", "/robot/nanobot-model");
+    const data = JSON.parse(textOf(res.buf) || "{}");
+    const configured = data.configured_model || "";
+    if (when === "avant") {
+      log("api  nanobot configuré  " + (configured || "inconnu"));
+      return;
+    }
+    const turn = data.last_turn;
+    if (!turn) {
+      log("api  nanobot utilisé  " + (configured || "inconnu") + "  (configuré, pas encore de tour)");
+      return;
+    }
+    const name = turn.model || (turn.preset ? ("preset " + turn.preset) : "") || configured || "inconnu";
+    const preset = turn.preset ? ("  preset " + turn.preset) : "";
+    const route = turn.route ? ("  route " + turn.route) : "";
+    log("api  nanobot utilisé  " + name + preset + route);
+  } catch (err) {
+    log("api  modèle nanobot indisponible  " + err);
+  }
+}
 async function resolveChatModel() {
   const asked = (sidecarConfig && sidecarConfig.chat_model) || "";
   try {
@@ -787,13 +810,176 @@ async function resolveChatModel() {
         return id.endsWith("/" + wanted) || id.endsWith(":" + wanted);
       }));
     const picked = hit || asked || names.find(isChatModel) || "";
-    logApi("GET", "/v1/models", res.status, res.ms, null, "modèle " + (picked || "—"));
+    logApi("GET", "/v1/models", res.status, res.ms, null, "liste Lemonade, réglage sidecar " + (picked || "—"));
     return picked;
   } catch (err) {
     log("api  GET /v1/models impossible  " + err);
     return asked;
   }
 }
+const TTS_PCM_RATE = 24000;
+const TTS_PREROLL_SEC = 0.18;
+let speechCtx = null;
+let speechNodes = [];
+
+function speechContext() {
+  const Ctor = window.AudioContext || window.webkitAudioContext;
+  if (!speechCtx) speechCtx = new Ctor();
+  return speechCtx;
+}
+
+function stopSpeechNodes() {
+  speechNodes.forEach((node) => { try { node.stop(); } catch (err) {} });
+  speechNodes = [];
+}
+
+function playBlobAudio(buf, ctype) {
+  const url = URL.createObjectURL(new Blob([buf], {type: ctype || "audio/mpeg"}));
+  return new Promise((resolve) => {
+    const player = new Audio(url);
+    const done = () => { URL.revokeObjectURL(url); resolve(); };
+    player.onended = done;
+    player.onerror = done;
+    player.play().catch(done);
+  });
+}
+
+async function playBufferedSpeech(body, why) {
+  const fallback = Object.assign({}, body);
+  delete fallback.response_format;
+  if (why) log("     repli fichier entier : " + why);
+  const speech = await api("POST", "/v1/audio/speech", fallback);
+  if ((speech.ctype || "").indexOf("audio/") !== 0 || speech.status >= 300) {
+    logApi("POST", "/v1/audio/speech", speech.status, speech.ms, speech.route, textOf(speech.buf).slice(0, 180));
+    return;
+  }
+  logApi("POST", "/v1/audio/speech", speech.status, speech.ms, speech.route, "audio " + speech.buf.byteLength + " o (fichier entier)");
+  return playBlobAudio(speech.buf, speech.ctype);
+}
+
+function decodePcm16le(bytes, carry) {
+  let src = bytes;
+  if (carry && carry.length) {
+    src = new Uint8Array(carry.length + bytes.length);
+    src.set(carry, 0);
+    src.set(bytes, carry.length);
+  }
+  const even = src.length - (src.length % 2);
+  const samples = new Float32Array(even / 2);
+  const view = new DataView(src.buffer, src.byteOffset, even);
+  for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+  const rest = even < src.length ? src.slice(even) : new Uint8Array(0);
+  return {samples: samples, rest: rest};
+}
+
+async function playSpeechStream(body) {
+  const started = performance.now();
+  let res;
+  try {
+    res = await fetch(apiBase() + "/v1/audio/speech", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    return playBufferedSpeech(body, "requête impossible " + err);
+  }
+  const route = res.headers.get("X-TTS-Engine") || res.headers.get("X-Chat-Route");
+  const ctype = (res.headers.get("Content-Type") || "").toLowerCase();
+  if (!res.ok || ctype.indexOf("audio/") !== 0) {
+    const buf = await res.arrayBuffer();
+    logApi("POST", "/v1/audio/speech", res.status, Math.round(performance.now() - started), route, textOf(buf).slice(0, 180));
+    return;
+  }
+  const isPcm = ctype.indexOf("audio/l16") === 0 || ctype.indexOf("audio/pcm") === 0;
+  const isWav = ctype.indexOf("wav") >= 0;
+  if (!res.body || typeof res.body.getReader !== "function" || (!isPcm && !isWav) || !(window.AudioContext || window.webkitAudioContext)) {
+    const buf = await res.arrayBuffer();
+    logApi("POST", "/v1/audio/speech", res.status, Math.round(performance.now() - started), route, "audio " + buf.byteLength + " o (fichier entier)");
+    return playBlobAudio(buf, ctype);
+  }
+
+  const ctx = speechContext();
+  if (ctx.state === "suspended") {
+    try { await ctx.resume(); } catch (err) {}
+  }
+  stopSpeechNodes();
+
+  const reader = res.body.getReader();
+  let carry = new Uint8Array(0);
+  let headerLeft = isWav ? 44 : 0;
+  let pending = [];
+  let pendingSamples = 0;
+  let playing = false;
+  let nextTime = 0;
+  let firstAudioMs = null;
+  let totalBytes = 0;
+  const preroll = Math.round(TTS_PCM_RATE * TTS_PREROLL_SEC);
+
+  function flushPending(force) {
+    if (!pendingSamples) return;
+    if (!playing && !force && pendingSamples < preroll) return;
+    const merged = new Float32Array(pendingSamples);
+    let off = 0;
+    pending.forEach((part) => { merged.set(part, off); off += part.length; });
+    pending = [];
+    pendingSamples = 0;
+    const buffer = ctx.createBuffer(1, merged.length, TTS_PCM_RATE);
+    buffer.copyToChannel(merged, 0);
+    const node = ctx.createBufferSource();
+    node.buffer = buffer;
+    node.connect(ctx.destination);
+    const now = ctx.currentTime;
+    if (!playing) {
+      nextTime = now + 0.03;
+      playing = true;
+    } else if (nextTime < now + 0.015) {
+      nextTime = now + 0.02;
+    }
+    node.start(nextTime);
+    nextTime += buffer.duration;
+    speechNodes.push(node);
+  }
+
+  function takeSamples(samples) {
+    if (!samples.length) return;
+    if (firstAudioMs === null) firstAudioMs = Math.round(performance.now() - started);
+    pending.push(samples);
+    pendingSamples += samples.length;
+    flushPending(false);
+  }
+
+  try {
+    while (true) {
+      const step = await reader.read();
+      if (step.done) break;
+      const value = step.value;
+      if (!value || !value.length) continue;
+      totalBytes += value.length;
+      let bytes = value;
+      if (headerLeft > 0) {
+        if (bytes.length <= headerLeft) { headerLeft -= bytes.length; continue; }
+        bytes = bytes.subarray(headerLeft);
+        headerLeft = 0;
+      }
+      const decoded = decodePcm16le(bytes, carry);
+      carry = decoded.rest;
+      takeSamples(decoded.samples);
+    }
+    flushPending(true);
+  } catch (err) {
+    if (!playing) return playBufferedSpeech(body, "flux coupé avant le son " + err);
+    log("     flux coupé après le début de la lecture  " + err);
+    return;
+  }
+
+  if (!playing) return playBufferedSpeech(body, "flux vide");
+  const ms = Math.round(performance.now() - started);
+  logApi("POST", "/v1/audio/speech", res.status, ms, route, "pcm flux " + totalBytes + " o, premier son reçu à " + firstAudioMs + " ms");
+  const remain = nextTime - ctx.currentTime;
+  if (remain > 0) await new Promise((resolve) => setTimeout(resolve, remain * 1000 + 40));
+}
+
 function sayLine(text, speed) {
   const say = String(text || "").trim();
   if (say) {
@@ -801,23 +987,9 @@ function sayLine(text, speed) {
     log("     lu  « " + say + " »");
   }
   if (!say || !document.getElementById("tts").checked) return Promise.resolve();
-  const body = {model: "tts-1", input: say, voice: "ff_siwis"};
+  const body = {model: "tts-1", input: say, voice: "ff_siwis", response_format: "pcm"};
   if (speed && Math.abs(speed - 1) > 0.015) body.speed = Math.round(speed * 1000) / 1000;
-  return api("POST", "/v1/audio/speech", body).then((speech) => {
-    if ((speech.ctype || "").indexOf("audio/") !== 0 || speech.status >= 300) {
-      logApi("POST", "/v1/audio/speech", speech.status, speech.ms, speech.route, textOf(speech.buf).slice(0, 180));
-      return;
-    }
-    logApi("POST", "/v1/audio/speech", speech.status, speech.ms, speech.route, "audio " + speech.buf.byteLength + " o");
-    const url = URL.createObjectURL(new Blob([speech.buf], {type: speech.ctype}));
-    return new Promise((resolve) => {
-      const player = new Audio(url);
-      const done = () => { URL.revokeObjectURL(url); resolve(); };
-      player.onended = done;
-      player.onerror = done;
-      player.play().catch(done);
-    });
-  }).catch((err) => { log("api  POST /v1/audio/speech impossible  " + err); });
+  return playSpeechStream(body).catch((err) => { log("api  POST /v1/audio/speech impossible  " + err); });
 }
 async function askBrain(text, image, fromVoice) {
   const phrase = (text || "").trim();
@@ -874,7 +1046,7 @@ async function askBrain(text, image, fromVoice) {
   const model = await resolveChatModel();
   const payload = {stream: false, messages: [{role: "system", content: SYSTEM_PROMPT}, {role: "user", content: content}]};
   if (model) payload.model = model;
-  log("api  modèle " + (model || "(celui du serveur)"));
+  await logNanobotModel("avant");
   let chat;
   try {
     chat = await api("POST", "/v1/chat/completions", payload);
@@ -887,6 +1059,7 @@ async function askBrain(text, image, fromVoice) {
   const reply = readAssistant(raw);
   const route = chat.route ? (chat.route + (chat.reason ? " (" + chat.reason + ")" : "")) : null;
   logApi("POST", "/v1/chat/completions", chat.status, chat.ms, route, asked);
+  await logNanobotModel("après");
   log("     « " + (reply || raw.slice(0, 240)) + " »");
   const failed = chat.status >= 400 || /^\s*(ERR |<!DOCTYPE|<!doctype|<html)/i.test(raw);
   await react(failed ? "" : reply, failed);

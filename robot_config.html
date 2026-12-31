@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RUX : configuration du sidecar</title>
+<style>
+body{font-family:sans-serif;max-width:58rem;margin:1rem auto;padding:0 1rem;color:#222}
+h1{font-size:1.5rem} h2{font-size:1.15rem;margin-top:1.6rem;border-bottom:1px solid #ddd}
+.note{background:#fff6d8;border:1px solid #e6cf7a;padding:.6rem .8rem;border-radius:6px}
+.ok{background:#e3f6e3;border:1px solid #9c9;padding:.6rem .8rem;border-radius:6px}
+.ko{background:#fbe3e3;border:1px solid #d99;padding:.6rem .8rem;border-radius:6px}
+.row{display:grid;grid-template-columns:minmax(14rem,1fr) minmax(14rem,1.4fr);gap:.3rem 1rem;padding:.55rem 0;border-bottom:1px solid #f0f0f0}
+.row small{display:block;color:#666}
+input[type=text],input[type=number],textarea,select{width:100%;box-sizing:border-box;padding:.35rem;font:inherit}
+textarea{min-height:4.5rem}
+.key{font-family:monospace;font-size:.8rem;color:#555}
+.tag{font-size:.75rem;background:#e8eefc;border-radius:4px;padding:.05rem .35rem;margin-left:.3rem}
+button{padding:.45rem 1rem;font:inherit;margin:.3rem .3rem .3rem 0}
+.actions{position:sticky;bottom:0;background:#fff;padding:.6rem 0;border-top:1px solid #ddd}
+@media (max-width:40rem){.row{grid-template-columns:1fr}}
+</style>
+<h1>Configuration du sidecar RUX</h1>
+<p id="msg"></p>
+<div class="note" id="protect"></div>
+<p>Les changements enregistrés prennent effet <strong>immédiatement</strong>, sans redémarrage, pour les prochaines demandes.
+Ils sont stockés dans <code>/data/sidecar_settings.json</code> (volume du sidecar), pas dans le <code>.env</code>.
+Un champ marqué « modifié ici » remplace la valeur du <code>.env</code> ; « Revenir au .env » retire cette modification.
+Les clés, jetons et mots de passe ne sont ni affichés ni modifiables sur cette page.</p>
+<form id="form"></form>
+<div class="actions">
+<button type="button" id="save">Enregistrer</button>
+<button type="button" id="reload">Recharger</button>
+<a href="/robot/sim">Simulateur</a>
+</div>
+<script>
+const form = document.getElementById("form");
+const msg = document.getElementById("msg");
+let state = null;
+const resets = new Set();
+
+function show(text, cls) { msg.textContent = text; msg.className = cls || ""; }
+
+function fieldInput(f) {
+  let el;
+  if (f.kind === "bool") {
+    el = document.createElement("select");
+    for (const [v, t] of [["1", "Activé"], ["0", "Désactivé"]]) {
+      const o = document.createElement("option"); o.value = v; o.textContent = t; el.appendChild(o);
+    }
+    el.value = f.value;
+  } else if (f.kind === "words" || f.kind === "text") {
+    el = document.createElement("textarea"); el.value = f.value;
+  } else if (f.kind === "voice" && state.voices.length) {
+    el = document.createElement("select");
+    const names = state.voices.includes(f.value) || !f.value ? state.voices : [f.value, ...state.voices];
+    for (const v of names) { const o = document.createElement("option"); o.value = v; o.textContent = v; el.appendChild(o); }
+    el.value = f.value;
+  } else if (f.kind === "int" || f.kind === "float") {
+    el = document.createElement("input"); el.type = "number"; el.step = f.kind === "int" ? "1" : "0.1"; el.min = "0"; el.value = f.value;
+  } else {
+    el = document.createElement("input"); el.type = "text"; el.value = f.value;
+    if (f.kind === "name" && f.key === "EMO_STT_MODEL" && state.stt_models.length) el.setAttribute("list", "stt-models");
+  }
+  el.dataset.key = f.key;
+  el.dataset.initial = f.value;
+  return el;
+}
+
+function render() {
+  form.innerHTML = "";
+  resets.clear();
+  const dl = document.createElement("datalist"); dl.id = "stt-models";
+  for (const m of state.stt_models) { const o = document.createElement("option"); o.value = m; dl.appendChild(o); }
+  form.appendChild(dl);
+  for (const g of state.groups) {
+    const h = document.createElement("h2"); h.textContent = g.label; form.appendChild(h);
+    for (const f of state.fields.filter(x => x.group === g.id)) {
+      const row = document.createElement("div"); row.className = "row";
+      const left = document.createElement("div");
+      const lab = document.createElement("label"); lab.textContent = f.label; left.appendChild(lab);
+      if (f.overridden) { const t = document.createElement("span"); t.className = "tag"; t.textContent = "modifié ici"; left.appendChild(t); }
+      const k = document.createElement("span"); k.className = "key"; k.textContent = f.key; left.appendChild(document.createElement("br")); left.appendChild(k);
+      if (f.help) { const s = document.createElement("small"); s.textContent = f.help; left.appendChild(s); }
+      const right = document.createElement("div");
+      right.appendChild(fieldInput(f));
+      if (f.overridden) {
+        const b = document.createElement("button"); b.type = "button"; b.textContent = "Revenir au .env (" + (f.env_value || "vide") + ")";
+        b.onclick = () => { resets.add(f.key); b.disabled = true; b.textContent = "Sera remis au .env à l'enregistrement"; };
+        right.appendChild(b);
+      }
+      row.appendChild(left); row.appendChild(right); form.appendChild(row);
+    }
+  }
+  const p = document.getElementById("protect");
+  p.textContent = state.admin_key_set
+    ? "Écriture protégée par la clé d'administration du sidecar (SIDECAR_ADMIN_KEY)."
+    : "Attention : aucune clé d'administration n'est configurée sur le sidecar. Toute personne du réseau local peut modifier ces réglages depuis cette page. L'écriture est seulement limitée au réseau local et aux envois venant de cette page.";
+}
+
+async function load() {
+  const r = await fetch("/robot/config/settings", {cache: "no-store"});
+  if (!r.ok) { show("Lecture impossible (" + r.status + ")", "ko"); return; }
+  state = await r.json();
+  render();
+}
+
+document.getElementById("reload").onclick = () => load().then(() => show(""));
+document.getElementById("save").onclick = async () => {
+  const values = {};
+  for (const el of form.querySelectorAll("[data-key]")) {
+    if (resets.has(el.dataset.key)) continue;
+    if (el.value !== el.dataset.initial) values[el.dataset.key] = el.value;
+  }
+  if (!Object.keys(values).length && !resets.size) { show("Aucun changement."); return; }
+  const headers = {"Content-Type": "application/json"};
+  const r = await fetch("/robot/config/settings", {method: "POST", headers, body: JSON.stringify({values, reset: [...resets]})});
+  let data = {};
+  try { data = await r.json(); } catch (e) {}
+  if (r.status === 401) {
+    const key = prompt("Clé d'administration du sidecar :");
+    if (key === null) { show("Enregistrement annulé.", "ko"); return; }
+    const r2 = await fetch("/robot/config/settings", {method: "POST", headers: {...headers, "Authorization": "Bearer " + key}, body: JSON.stringify({values, reset: [...resets]})});
+    data = await r2.json().catch(() => ({}));
+    if (!r2.ok) { show("Refusé : " + (data.error || r2.status), "ko"); return; }
+  } else if (!r.ok) {
+    show("Refusé : " + ((data.errors || [data.error || r.status]).join(" ; ")), "ko"); return;
+  }
+  await load();
+  show("Enregistré. Les nouveaux réglages sont actifs.", "ok");
+};
+load();
+</script>
+</html>
