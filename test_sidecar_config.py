@@ -2,6 +2,8 @@ import json
 import os
 import tempfile
 import unittest
+
+import emo_server
 from pathlib import Path
 
 import sidecar_config as sc
@@ -88,6 +90,20 @@ class ConfigStoreTests(unittest.TestCase):
         for key in sc.FIELD_BY_KEY:
             self.assertFalse(any(s in key for s in ("KEY", "TOKEN", "SECRET", "PASSWORD")), key)
 
+
+    def test_tts_engine_and_format_choices(self):
+        self.assertEqual(sc.validate("TTS_ENGINE", "auto"), ("auto", None))
+        self.assertEqual(sc.validate("TTS_ENGINE", "KOKORO"), ("kokoro", None))
+        self.assertIsNotNone(sc.validate("TTS_ENGINE", "phonon")[1])
+        self.assertEqual(sc.validate("TTS_FORMAT", "pcm"), ("pcm", None))
+        self.assertEqual(sc.validate("TTS_FORMAT", "mp3"), ("mp3", None))
+        self.assertIsNotNone(sc.validate("TTS_FORMAT", "ogg")[1])
+        fields = {f["key"]: f for f in sc.current(emo_server.DEFAULTS)}
+        self.assertEqual(fields["TTS_ENGINE"]["kind"], "choice")
+        self.assertEqual([c["value"] for c in fields["TTS_ENGINE"]["choices"]], ["auto", "pocket", "kokoro"])
+        self.assertEqual(fields["TTS_FORMAT"]["kind"], "choice")
+        self.assertEqual([c["value"] for c in fields["TTS_FORMAT"]["choices"]], ["auto", "pcm", "mp3"])
+        self.assertEqual(fields["SIDECAR_HEALTH_ENABLED"]["value"], "1")
 
 if __name__ == "__main__":
     unittest.main()

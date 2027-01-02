@@ -56,6 +56,10 @@ DEFAULTS = {
     "POCKET_TTS_URL": "",
     "POCKET_TTS_VOICE": "alba",
     "POCKET_TTS_TIMEOUT": "20",
+    # Moteur de voix : auto (Pocket si configuré, sinon Kokoro), pocket (repli Kokoro), kokoro (force Kokoro).
+    "TTS_ENGINE": "auto",
+    # Format de voix : auto (respecte response_format du client), pcm (flux), mp3.
+    "TTS_FORMAT": "auto",
     "EMO_AUDIO_CMD": "",
     "EMO_AUDIO_MODEL": "emotion2vec",
     "EMO_AUDIO_ONNX": "",
@@ -95,10 +99,9 @@ DEFAULTS = {
     "NANOBOT_HEAVY_CHARS": "200",
     "NANOBOT_TIMEOUT": "120",
     "SIDECAR_ADMIN_KEY": "",
-    # 1 = GET /health répond 200. Désactivé par défaut : l'application GeeUIVoice teste /health
-    # et, si le sidecar répond 2xx, choisit CosyVoice pour une phrase non neutre. CosyVoice étant
-    # désactivé, cette demande serait lue par Pocket, et le flux PCM serait sauté pour cette phrase.
-    "SIDECAR_HEALTH_ENABLED": "0",
+    # 1 = GET /health répond 200 (avec cosyvoice_enabled pour éviter que l'application ne choisisse
+    # CosyVoice quand il est coupé). Mettre à 0 uniquement pour compatibilité temporaire avec un ancien APK.
+    "SIDECAR_HEALTH_ENABLED": "1",
 }
 
 
@@ -118,8 +121,8 @@ def _float_env(name, default):
 
 
 def health_enabled():
-    """GET /health ne répond 200 que si SIDECAR_HEALTH_ENABLED est activé (désactivé par défaut)."""
-    return env("SIDECAR_HEALTH_ENABLED").lower() in ("1", "true", "yes", "on")
+    """GET /health répond 200 sauf si SIDECAR_HEALTH_ENABLED est explicitement désactivé (0/false/off)."""
+    return env("SIDECAR_HEALTH_ENABLED").lower() not in ("0", "false", "no", "off")
 
 
 def config():
@@ -140,6 +143,8 @@ def config():
         "pocket_tts_voice": env("POCKET_TTS_VOICE"),
         "pocket_tts_timeout": float(env("POCKET_TTS_TIMEOUT") or "20"),
         "pocket_tts_enabled": bool(env("POCKET_TTS_URL")),
+        "tts_engine": env("TTS_ENGINE").lower() if env("TTS_ENGINE").lower() in ("auto", "pocket", "kokoro") else "auto",
+        "tts_format": env("TTS_FORMAT").lower() if env("TTS_FORMAT").lower() in ("auto", "pcm", "mp3") else "auto",
         "audio_cmd": env("EMO_AUDIO_CMD"),
         "audio_model": env("EMO_AUDIO_MODEL"),
         "audio_onnx": env("EMO_AUDIO_ONNX"),
@@ -1318,13 +1323,17 @@ class Handler(BaseHTTPRequestHandler):
             self._stream(self._proxy("/v1/audio/speech", body, content_type), {"X-TTS-Engine": "kokoro"})
             return
         text = str(data.get("input") or "")
-        voice = pocket_voice(data.get("voice"), cfg) if cfg["pocket_tts_enabled"] and text.strip() else None
+        tts_engine = cfg.get("tts_engine", "auto")
+        tts_format = cfg.get("tts_format", "auto")
+        req_format = tts_format if tts_format in ("pcm", "mp3") else (data.get("response_format") or "mp3")
+        use_pocket = tts_engine != "kokoro" and cfg["pocket_tts_enabled"] and bool(text.strip())
+        voice = pocket_voice(data.get("voice"), cfg) if use_pocket else None
         if voice:
             pocket = {
                 "model": "tts-1",
                 "input": text,
                 "voice": voice,
-                "response_format": data.get("response_format") or "mp3",
+                "response_format": req_format,
             }
             if "stream" in data:
                 pocket["stream"] = data["stream"]
@@ -1340,15 +1349,18 @@ class Handler(BaseHTTPRequestHandler):
                     timeout=cfg["pocket_tts_timeout"],
                 )
                 log(
-                    f"speech engine=pocket voice={voice} chars={len(text)} "
+                    f"speech engine=pocket voice={voice} format={req_format} chars={len(text)} "
                     f"headers_after={time.time() - started:.2f}s"
                 )
                 self._stream(response, {"X-TTS-Engine": "pocket"})
                 return
             except Exception as exc:
                 log(f"speech engine=kokoro fallback reason=pocket:{exc}")
+        kokoro_req = dict(data)
+        if tts_format in ("pcm", "mp3"):
+            kokoro_req["response_format"] = tts_format
         self._stream(
-            self._proxy("/v1/audio/speech", kokoro_body(data, cfg), "application/json"),
+            self._proxy("/v1/audio/speech", kokoro_body(kokoro_req, cfg), "application/json"),
             {"X-TTS-Engine": "kokoro"},
         )
 
@@ -1879,9 +1891,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/health":
             if health_enabled():
-                self._json(200, {"status": "ok", "service": "geeuivoice-sidecar"})
+                cfg = config()
+                self._json(200, {
+                    "status": "ok",
+                    "service": "geeuivoice-sidecar",
+                    "cosyvoice_enabled": cfg["cosyvoice_enabled"],
+                    "pocket_tts_enabled": cfg["pocket_tts_enabled"],
+                    "tts_engine": cfg["tts_engine"],
+                    "tts_format": cfg["tts_format"],
+                })
             else:
-                # Même réponse qu'avant l'ajout de la route : l'application voit un 404.
+                # Désactivé explicitement (compatibilité temporaire avec un ancien APK).
                 self._json(404, {"error": "not found"})
             return
         if path == "/robot/nanobot-model":

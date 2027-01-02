@@ -34,6 +34,10 @@ FIELDS = [
     ("NANOBOT_SESSION", "Session nanobot", "name", "nanobot",
      "Changer de session change l'historique utilisé. L'ancienne session n'est pas effacée."),
     ("NANOBOT_TIMEOUT", "Délai nanobot (secondes)", "float", "nanobot", ""),
+    ("TTS_ENGINE", "Moteur de synthèse vocale", "choice", "voix",
+     "auto = Pocket TTS (repli Kokoro), pocket = Pocket TTS, kokoro = forcer Kokoro."),
+    ("TTS_FORMAT", "Format audio de la voix", "choice", "voix",
+     "auto = format demandé par le client (PCM en flux ou MP3), pcm = forcer PCM, mp3 = forcer MP3."),
     ("POCKET_TTS_VOICE", "Voix Pocket TTS", "voice", "voix", "Voix par défaut de la synthèse Pocket TTS."),
     ("POCKET_TTS_URL", "Adresse Pocket TTS", "url", "voix", "Vide = Pocket TTS désactivé, Kokoro utilisé."),
     ("POCKET_TTS_TIMEOUT", "Délai Pocket TTS (secondes)", "float", "voix", ""),
@@ -54,6 +58,8 @@ FIELDS = [
     ("EMO_CHAT_MODEL", "Modèle de chat de repli (Lemonade)", "name", "services", ""),
     ("VISION_MODEL", "Modèle de vision", "name", "services", ""),
     ("HERMES_URL", "Adresse Hermes", "url", "services", ""),
+    ("SIDECAR_HEALTH_ENABLED", "Route de santé GET /health", "bool", "services",
+     "Activé par défaut (expose cosyvoice_enabled). Désactiver seulement pour un ancien APK."),
 ]
 FIELD_BY_KEY = {f[0]: f for f in FIELDS}
 GROUPS = [
@@ -63,6 +69,18 @@ GROUPS = [
     ("services", "Autres services"),
 ]
 TRUE = ("1", "true", "yes", "on")
+CHOICES = {
+    "TTS_ENGINE": [
+        ("auto", "Automatique (Pocket TTS, repli Kokoro)"),
+        ("pocket", "Pocket TTS (repli Kokoro)"),
+        ("kokoro", "Kokoro uniquement"),
+    ],
+    "TTS_FORMAT": [
+        ("auto", "Automatique (format demandé par le client)"),
+        ("pcm", "PCM (flux)"),
+        ("mp3", "MP3"),
+    ],
+}
 NAME_RE = re.compile(r"^[\w .:/+@-]{0,200}$", re.UNICODE)
 
 _lock = threading.RLock()
@@ -178,6 +196,12 @@ def validate(key, value):
         if parsed.username or parsed.password:
             return None, f"{key} : pas d'identifiant dans l'adresse"
         return value.rstrip("/"), None
+    if kind == "choice":
+        allowed = [c[0] for c in CHOICES.get(key, ())]
+        low = value.lower()
+        if low not in allowed:
+            return None, f"{key} : valeur attendue parmi {', '.join(allowed)}"
+        return low, None
     if kind in ("name", "voice"):
         if not NAME_RE.match(value):
             return None, f"{key} : caractères non autorisés"
@@ -197,17 +221,20 @@ def current(defaults):
             raw = os.environ.get(key)
             effective = raw.strip() if raw is not None and raw.strip() else defaults.get(key, "")
             if kind == "bool":
-                if key == "NANOBOT_DELEGATE_ON_TAG":
+                if key in ("NANOBOT_DELEGATE_ON_TAG", "SIDECAR_HEALTH_ENABLED"):
                     effective = "0" if effective.lower() in ("0", "false", "no", "off") else "1"
                     base_effective = "0" if base_effective.lower() in ("0", "false", "no", "off") else "1"
                 else:
                     effective = "1" if effective.lower() in TRUE else "0"
                     base_effective = "1" if base_effective.lower() in TRUE else "0"
-            out.append({
+            item = {
                 "key": key, "label": label, "kind": kind, "group": group, "help": help_text,
                 "value": effective, "env_value": base_effective,
                 "overridden": key in saved, "restart": False,
-            })
+            }
+            if kind == "choice":
+                item["choices"] = [{"value": v, "label": t} for v, t in CHOICES.get(key, ())]
+            out.append(item)
         return out
 
 

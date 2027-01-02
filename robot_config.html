@@ -48,6 +48,12 @@ function fieldInput(f) {
       const o = document.createElement("option"); o.value = v; o.textContent = t; el.appendChild(o);
     }
     el.value = f.value;
+  } else if (f.kind === "choice" && Array.isArray(f.choices)) {
+    el = document.createElement("select");
+    for (const c of f.choices) {
+      const o = document.createElement("option"); o.value = c.value; o.textContent = c.label; el.appendChild(o);
+    }
+    el.value = f.value;
   } else if (f.kind === "words" || f.kind === "text") {
     el = document.createElement("textarea"); el.value = f.value;
   } else if (f.kind === "voice" && state.voices.length) {
