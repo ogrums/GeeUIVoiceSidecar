@@ -64,7 +64,10 @@ class ScriptedNanobot:
             handler.end_headers()
             handler.wfile.write(raw)
             return
-        reply = self.replies.get((self.model, stream), self.replies.get(self.model, "[happy] Salut"))
+        if "résultats de recherche web" in text.lower():
+            reply = self.replies.get("followup", "[neutral] Réponse avec les résultats.")
+        else:
+            reply = self.replies.get((self.model, stream), self.replies.get(self.model, "[happy] Salut"))
         if stream:
             pieces = reply if isinstance(reply, list) else [reply]
             handler.send_response(200)
@@ -204,12 +207,18 @@ class DelegationTests(unittest.TestCase):
     def test_fake_tool_call_non_stream(self):
         with Harness() as h:
             h.nanobot.replies["rapide"] = "Je vais chercher ça tout de suite " + FAKE_CALL
-            h.nanobot.replies["lourd"] = "[neutral] Demain, pluie et 8 degrés."
-            _, body = h.chat("Tu peux me dire le temps qu'il fera ?")
+            h.nanobot.replies["followup"] = "[neutral] Demain, pluie et 8 degrés."
+            original = server.duckduckgo_search
+            server.duckduckgo_search = lambda query, max_results=5, timeout=30: "1. prévision"
+            try:
+                _, body = h.chat("bonjour")
+            finally:
+                server.duckduckgo_search = original
             self.assertNotIn("[call:", body.decode())
+            self.assertNotIn("web_search", json_text(body).lower())
             self.assertIn("Demain, pluie", json_text(body))
-            h.wait_restore()
-            self.assertIn("/model lourd", h.nanobot.texts())
+            time.sleep(0.1)
+            self.assertNotIn("/model lourd", h.nanobot.texts())
 
     def test_normal_reply_does_not_escalate(self):
         with Harness() as h:
@@ -255,13 +264,19 @@ class DelegationTests(unittest.TestCase):
     def test_stream_fake_call_split_across_chunks(self):
         with Harness() as h:
             h.nanobot.replies[("rapide", True)] = ["[call:", "web_search{query:météo}]"]
-            h.nanobot.replies[("lourd", True)] = "[neutral] Ciel couvert."
-            _, body = h.chat("cherche", stream=True)
+            h.nanobot.replies["followup"] = "[neutral] Ciel couvert."
+            original = server.duckduckgo_search
+            server.duckduckgo_search = lambda query, max_results=5, timeout=30: "1. prévision"
+            try:
+                _, body = h.chat("cherche", stream=True)
+            finally:
+                server.duckduckgo_search = original
             text = sse_text(body)
             self.assertNotIn("[call:", text)
+            self.assertNotIn("web_search", text.lower())
             self.assertIn("Ciel couvert.", text)
-            h.wait_restore()
-            self.assertEqual(1, h.nanobot.texts().count("/model lourd"))
+            time.sleep(0.1)
+            self.assertEqual(0, h.nanobot.texts().count("/model lourd"))
 
     def test_stream_normal_reply_passthrough(self):
         with Harness() as h:

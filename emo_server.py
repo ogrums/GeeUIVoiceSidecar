@@ -25,6 +25,7 @@ from urllib.request import Request, urlopen
 
 import hermes_tasks
 import robot_channel
+import sidecar_config
 import vision
 import mood_engine
 
@@ -55,6 +56,10 @@ DEFAULTS = {
     "POCKET_TTS_URL": "",
     "POCKET_TTS_VOICE": "alba",
     "POCKET_TTS_TIMEOUT": "20",
+    # Moteur de voix : auto (Pocket si configuré, sinon Kokoro), pocket (repli Kokoro), kokoro (force Kokoro).
+    "TTS_ENGINE": "auto",
+    # Format de voix : auto (respecte response_format du client), pcm (flux), mp3.
+    "TTS_FORMAT": "auto",
     "EMO_AUDIO_CMD": "",
     "EMO_AUDIO_MODEL": "emotion2vec",
     "EMO_AUDIO_ONNX": "",
@@ -94,6 +99,9 @@ DEFAULTS = {
     "NANOBOT_HEAVY_CHARS": "200",
     "NANOBOT_TIMEOUT": "120",
     "SIDECAR_ADMIN_KEY": "",
+    # 1 = GET /health répond 200 (avec cosyvoice_enabled pour éviter que l'application ne choisisse
+    # CosyVoice quand il est coupé). Mettre à 0 uniquement pour compatibilité temporaire avec un ancien APK.
+    "SIDECAR_HEALTH_ENABLED": "1",
 }
 
 
@@ -110,6 +118,11 @@ def _float_env(name, default):
     except ValueError:
         return default
     return value if value > 0 else default
+
+
+def health_enabled():
+    """GET /health répond 200 sauf si SIDECAR_HEALTH_ENABLED est explicitement désactivé (0/false/off)."""
+    return env("SIDECAR_HEALTH_ENABLED").lower() not in ("0", "false", "no", "off")
 
 
 def config():
@@ -130,6 +143,8 @@ def config():
         "pocket_tts_voice": env("POCKET_TTS_VOICE"),
         "pocket_tts_timeout": float(env("POCKET_TTS_TIMEOUT") or "20"),
         "pocket_tts_enabled": bool(env("POCKET_TTS_URL")),
+        "tts_engine": env("TTS_ENGINE").lower() if env("TTS_ENGINE").lower() in ("auto", "pocket", "kokoro") else "auto",
+        "tts_format": env("TTS_FORMAT").lower() if env("TTS_FORMAT").lower() in ("auto", "pcm", "mp3") else "auto",
         "audio_cmd": env("EMO_AUDIO_CMD"),
         "audio_model": env("EMO_AUDIO_MODEL"),
         "audio_onnx": env("EMO_AUDIO_ONNX"),
@@ -687,6 +702,75 @@ def is_heavy(text, words=None, max_light=None):
     return any(word in lower for word in words)
 
 
+
+_NANOBOT_MODEL_LOCK = threading.Lock()
+_NANOBOT_PRESET_MODELS = {}
+_NANOBOT_LAST_TURN = {}
+
+
+def _remember_preset_model(preset, model):
+    if not preset or not model:
+        return
+    with _NANOBOT_MODEL_LOCK:
+        _NANOBOT_PRESET_MODELS[str(preset)] = str(model)
+
+
+def _nanobot_configured_model():
+    """Model id reported by nanobot GET /v1/models (default preset at startup)."""
+    cfg = config()
+    base = (cfg.get("nanobot_url") or "").rstrip("/")
+    if not base:
+        return ""
+    request = Request(base + "/models", headers=_nanobot_headers(), method="GET")
+    with urlopen(request, timeout=5) as response:
+        data = json.loads(response.read().decode("utf-8", "replace") or "{}")
+    items = data.get("data") or []
+    if items and isinstance(items[0], dict):
+        return str(items[0].get("id") or "")
+    return ""
+
+
+def _record_nanobot_turn(route, preset, model=""):
+    with _NANOBOT_MODEL_LOCK:
+        if preset and model:
+            _NANOBOT_PRESET_MODELS[str(preset)] = str(model)
+        known = model or _NANOBOT_PRESET_MODELS.get(str(preset) or "", "")
+        _NANOBOT_LAST_TURN.clear()
+        _NANOBOT_LAST_TURN.update({
+            "route": route,
+            "preset": preset or "",
+            "model": known or "",
+        })
+
+
+def _nanobot_model_status():
+    configured = ""
+    error = ""
+    try:
+        configured = _nanobot_configured_model()
+    except Exception as exc:
+        error = type(exc).__name__
+    with _NANOBOT_MODEL_LOCK:
+        last = dict(_NANOBOT_LAST_TURN)
+        presets = dict(_NANOBOT_PRESET_MODELS)
+    if configured:
+        fast = config().get("nanobot_fast") or "rapide"
+        presets.setdefault(fast, configured)
+        if last and not last.get("model") and last.get("preset") in presets:
+            last["model"] = presets[last["preset"]]
+        if last and not last.get("model") and last.get("route") == "nanobot" and last.get("preset") == (config().get("nanobot_fast") or "rapide"):
+            last["model"] = configured
+    out = {
+        "configured_model": configured,
+        "source": "nanobot GET /v1/models",
+        "presets": presets,
+        "last_turn": last or None,
+    }
+    if error:
+        out["error"] = error
+    return out
+
+
 def _nanobot_headers():
     headers = {"Content-Type": "application/json"}
     key = env("NANOBOT_API_KEY")
@@ -759,8 +843,17 @@ def _nanobot_command(session_id, command, timeout=30):
                 pass
         return False
     try:
-        response.read()
-        return 200 <= response.status < 300
+        raw = response.read()
+        ok = 200 <= response.status < 300
+        try:
+            text = json.loads(raw)["choices"][0]["message"].get("content") or ""
+        except (ValueError, KeyError, IndexError, TypeError):
+            text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        switched = re.search(r"Switched model preset to `([^`]+)`", text or "")
+        model = re.search(r"Model: `([^`]+)`", text or "")
+        if switched and model:
+            _remember_preset_model(switched.group(1), model.group(1))
+        return ok
     finally:
         response.close()
 
@@ -982,6 +1075,129 @@ def kokoro_body(data, cfg):
     return json.dumps(out, ensure_ascii=False).encode()
 
 
+
+# --- interception d'un faux web_search écrit en texte -----------------------
+# Si la réponse finale de nanobot contient le mot web_search (quel que soit le
+# sujet, preset rapide ou lourd), le sidecar ne la fait pas lire. Il extrait la
+# requête, cherche lui-même avec DuckDuckGo (ddgs, comme nanobot), puis redemande
+# au même preset de répondre avec ces résultats. Une seule interception par tour.
+_WRITTEN_WEB_SEARCH = re.compile(r"web_search", re.IGNORECASE)
+_GEMMA_QUOTE = '<|"|>'
+
+
+def written_web_search(text):
+    """True si la réponse contient web_search écrit en texte."""
+    return bool(text) and bool(_WRITTEN_WEB_SEARCH.search(text))
+
+
+def _clean_search_query(value):
+    value = (value or "").replace(_GEMMA_QUOTE, " ")
+    value = value.strip().strip("\"'`“”«»").strip()
+    value = re.sub(r"\s+", " ", value)
+    return value.strip(" ,;:")
+
+
+def extract_web_search_query(text, fallback):
+    """Requête écrite à côté de web_search, sinon la question de l'utilisateur."""
+    fallback = (fallback or "").strip()
+    if not text:
+        return fallback
+    match = _WRITTEN_WEB_SEARCH.search(text)
+    if not match:
+        return fallback
+    tail = text[match.end():]
+    named = re.search(
+        r"""(?:query|q|recherche)\s*[:=]\s*(?:<\|"\|>|["'“«])?\s*(.+?)\s*(?:<\|"\|>|["'”»]|\}|\]|$)""",
+        tail,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if named:
+        query = _clean_search_query(named.group(1))
+        if query:
+            return query
+    colon = re.match(r"\s*:\s*([^\]\n]+)", tail)
+    if colon:
+        query = _clean_search_query(colon.group(1))
+        if query and query.lower() not in ("web_search",):
+            return query
+    quoted = re.search(
+        r"""(?:<\|"\|>|["“«])\s*(.+?)\s*(?:<\|"\|>|["”»])""",
+        tail,
+        re.DOTALL,
+    )
+    if quoted:
+        query = _clean_search_query(quoted.group(1))
+        if query:
+            return query
+    return fallback
+
+
+def duckduckgo_search(query, max_results=5, timeout=30):
+    """Recherche DuckDuckGo via ddgs, le même client que nanobot. Pas de clé."""
+    from ddgs import DDGS
+
+    last = None
+    raw = None
+    for _attempt in range(2):
+        try:
+            ddgs = DDGS(timeout=min(10, timeout))
+            raw = ddgs.text(query, max_results=max_results)
+            last = None
+            break
+        except Exception as exc:
+            last = exc
+    if last is not None:
+        raise last
+    lines = [f"Résultats pour : {query}", ""]
+    count = 0
+    for item in raw or []:
+        if not isinstance(item, dict):
+            continue
+        count += 1
+        title = str(item.get("title") or "").strip()
+        url = str(item.get("href") or item.get("url") or "").strip()
+        snippet = str(item.get("body") or item.get("content") or "").strip()
+        lines.append(f"{count}. {title}")
+        if url:
+            lines.append(f"   {url}")
+        if snippet:
+            lines.append(f"   {snippet}")
+        if count >= max_results:
+            break
+    if count == 0:
+        return f"Aucun résultat pour : {query}"
+    return "\n".join(lines)
+
+
+def search_followup_prompt(question, query, results):
+    return (
+        "Voici des résultats de recherche web pour répondre à la question.\n"
+        f"Question : {question}\n"
+        f"Requête utilisée : {query}\n"
+        f"{results}\n\n"
+        "Réponds à la question en français avec ces résultats. "
+        "N'écris pas web_search et n'appelle aucun outil. "
+        "Commence par une balise d'émotion, par exemple [neutral] ou [happy]."
+    )
+
+
+def _read_sse_all(response, head):
+    """Lit tout le flux SSE nanobot. Renvoie (brut, texte, statut, content-type)."""
+    raw = head or b""
+    status = getattr(response, "status", 200)
+    ctype = response.headers.get("Content-Type") if getattr(response, "headers", None) else "text/event-stream"
+    try:
+        while True:
+            chunk = response.read1(16384)
+            if not chunk:
+                break
+            raw += chunk
+    finally:
+        response.close()
+    text, _done = _sse_text(raw)
+    return raw, text, status, ctype
+
+
 class Handler(BaseHTTPRequestHandler):
     def _json(self, code, payload):
         # UTF-8, not \u escapes: older app builds decode \u00e9 as "u00e9".
@@ -1107,13 +1323,17 @@ class Handler(BaseHTTPRequestHandler):
             self._stream(self._proxy("/v1/audio/speech", body, content_type), {"X-TTS-Engine": "kokoro"})
             return
         text = str(data.get("input") or "")
-        voice = pocket_voice(data.get("voice"), cfg) if cfg["pocket_tts_enabled"] and text.strip() else None
+        tts_engine = cfg.get("tts_engine", "auto")
+        tts_format = cfg.get("tts_format", "auto")
+        req_format = tts_format if tts_format in ("pcm", "mp3") else (data.get("response_format") or "mp3")
+        use_pocket = tts_engine != "kokoro" and cfg["pocket_tts_enabled"] and bool(text.strip())
+        voice = pocket_voice(data.get("voice"), cfg) if use_pocket else None
         if voice:
             pocket = {
                 "model": "tts-1",
                 "input": text,
                 "voice": voice,
-                "response_format": data.get("response_format") or "mp3",
+                "response_format": req_format,
             }
             if "stream" in data:
                 pocket["stream"] = data["stream"]
@@ -1129,15 +1349,18 @@ class Handler(BaseHTTPRequestHandler):
                     timeout=cfg["pocket_tts_timeout"],
                 )
                 log(
-                    f"speech engine=pocket voice={voice} chars={len(text)} "
+                    f"speech engine=pocket voice={voice} format={req_format} chars={len(text)} "
                     f"headers_after={time.time() - started:.2f}s"
                 )
                 self._stream(response, {"X-TTS-Engine": "pocket"})
                 return
             except Exception as exc:
                 log(f"speech engine=kokoro fallback reason=pocket:{exc}")
+        kokoro_req = dict(data)
+        if tts_format in ("pcm", "mp3"):
+            kokoro_req["response_format"] = tts_format
         self._stream(
-            self._proxy("/v1/audio/speech", kokoro_body(data, cfg), "application/json"),
+            self._proxy("/v1/audio/speech", kokoro_body(kokoro_req, cfg), "application/json"),
             {"X-TTS-Engine": "kokoro"},
         )
 
@@ -1458,6 +1681,8 @@ class Handler(BaseHTTPRequestHandler):
         content = mood_prefix + prefix + user_text
         stream = bool(data.get("stream"))
         heavy = is_heavy(user_text)
+        used_preset = cfg["nanobot_heavy"] if heavy else cfg["nanobot_fast"]
+        turn_route = "nanobot"
         payload = {
             "session_id": session_id,
             "messages": [{"role": "user", "content": content}],
@@ -1479,49 +1704,57 @@ class Handler(BaseHTTPRequestHandler):
                     f"stream={stream} chars={len(content)}"
                 )
                 response, text, raw = self._nanobot_turn(payload)
-                escalate = False
+                stream_meta = None
                 if stream:
-                    if delegate_on and not heavy:
-                        decision, text, _started = self._relay_filtered_stream(response, raw, True)
-                        if decision == "delegate":
+                    raw, text, status, ctype = _read_sse_all(response, raw)
+                    stream_meta = (status, ctype)
+                    response = None
+                escalate = False
+                if written_web_search(text):
+                    client_started = True
+                    self._answer_written_web_search(
+                        session_id, user_text, text, stream, response, raw, stream_meta, clean=True
+                    )
+                else:
+                    if not stream:
+                        reason = delegation_reason(text) if delegate_on and not heavy else None
+                        if reason:
                             escalate = True
-                        elif decision == "late":
-                            escalate = True
-                            late_stream = True
-                            client_started = True
                         else:
                             client_started = True
-                    elif delegate_on:
-                        client_started = True
-                        self._relay_filtered_stream(response, raw, False)
+                            self._send_nanobot_json(response, raw, text, delegate_on)
                     else:
+                        reason = delegation_reason(text) if delegate_on and not heavy else None
+                        if reason:
+                            escalate = True
+                        else:
+                            client_started = True
+                            self._send_buffered_nanobot_stream(raw, stream_meta, delegate_on and (heavy or True))
+                    if escalate:
+                        reason = delegation_reason(text)
+                        log(
+                            f"chat route=nanobot delegate session={session_id} reason={reason} "
+                            f"stream={stream}"
+                        )
+                        if not _nanobot_command(session_id, f"/model {cfg['nanobot_heavy']}"):
+                            raise RuntimeError("model_switch_heavy_failed")
+                        switched = True
+                        used_preset = cfg["nanobot_heavy"]
+                        # Une seule escalade par tour : la réponse du lourd n'est jamais ré-escaladée.
+                        response, text, raw = self._nanobot_turn(payload)
+                        if stream:
+                            raw, text, status, ctype = _read_sse_all(response, raw)
+                            stream_meta = (status, ctype)
+                            response = None
                         client_started = True
-                        self._stream_nanobot(response, raw)
-                else:
-                    reason = delegation_reason(text) if delegate_on and not heavy else None
-                    if reason:
-                        escalate = True
-                    else:
-                        client_started = True
-                        self._send_nanobot_json(response, raw, text, delegate_on)
-                if escalate:
-                    reason = delegation_reason(text)
-                    log(
-                        f"chat route=nanobot delegate session={session_id} reason={reason} "
-                        f"stream={stream}"
-                    )
-                    if not _nanobot_command(session_id, f"/model {cfg['nanobot_heavy']}"):
-                        raise RuntimeError("model_switch_heavy_failed")
-                    switched = True
-                    # Une seule escalade par tour : la réponse du lourd n'est jamais ré-escaladée.
-                    response, text, raw = self._nanobot_turn(payload)
-                    client_started = True
-                    if stream and late_stream:
-                        self._append_heavy_stream(response, raw)
-                    elif stream:
-                        self._relay_filtered_stream(response, raw, False)
-                    else:
-                        self._send_nanobot_json(response, raw, text, True)
+                        if written_web_search(text):
+                            self._answer_written_web_search(
+                                session_id, user_text, text, stream, response, raw, stream_meta, clean=True
+                            )
+                        elif stream:
+                            self._send_buffered_nanobot_stream(raw, stream_meta, True)
+                        else:
+                            self._send_nanobot_json(response, raw, text, True)
             except Exception as exc:
                 if client_started:
                     log(f"nanobot chat failed mid-stream: {exc}")
@@ -1531,11 +1764,77 @@ class Handler(BaseHTTPRequestHandler):
                         except Exception:
                             pass
                 else:
+                    turn_route = "lemonade"
                     self._lemonade_chat(body, content_type, str(exc))
             finally:
+                _record_nanobot_turn(turn_route, used_preset if turn_route == "nanobot" else "")
                 if switched:
                     if not _nanobot_command(session_id, f"/model {cfg['nanobot_fast']}"):
                         log("nanobot failed to restore fast model")
+
+
+    def _send_buffered_nanobot_stream(self, raw, stream_meta, clean):
+        """Renvoie un flux SSE déjà lu en entier, en retirant les balises de délégation si demandé."""
+        status, ctype = stream_meta or (200, "text/event-stream")
+        text, done = _sse_text(raw)
+        cleaned = strip_delegation_markup(text) if clean else text
+        if clean and cleaned != text and not re.sub(r"\[[^\]]*\]", "", cleaned).strip():
+            cleaned = DELEGATE_FALLBACK_TEXT
+        self._begin_sse(status, ctype or "text/event-stream; charset=utf-8")
+        if cleaned == text:
+            self._write_chunk(raw)
+        else:
+            if cleaned:
+                self._write_chunk(_sse_content_chunk(cleaned, _sse_first_event(raw)))
+            self._write_chunk(b"data: [DONE]\n\n")
+            done = True
+        self._finish_sse(done or b"data: [DONE]" in raw)
+
+    def _reply_text(self, text, stream, response=None, raw=None):
+        if stream:
+            content_type, body = openai_reply(text, True)
+            self._begin_sse(200, content_type)
+            self._write_chunk(body)
+            self._finish_sse(True)
+            return
+        if response is not None and raw is not None:
+            self._send_nanobot_json(response, _replace_json_content(raw, text), text, False)
+            return
+        content_type, body = openai_reply(text, False)
+        self._raw(200, body, content_type, {"X-Chat-Route": "nanobot"})
+
+    def _answer_written_web_search(self, session_id, user_text, text, stream, response, raw, stream_meta, clean=True):
+        """Intercepte un web_search écrit, cherche, et redemande une fois au preset courant."""
+        query = extract_web_search_query(text, user_text)
+        log(f"chat route=nanobot intercept web_search session={session_id} query={query[:80]!r} stream={stream}")
+        try:
+            results = duckduckgo_search(query)
+        except Exception as exc:
+            log(f"duckduckgo search failed: {type(exc).__name__}")
+            results = f"Recherche indisponible ({type(exc).__name__})."
+        prompt = search_followup_prompt(user_text, query, results)
+        follow = {
+            "session_id": session_id,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+        }
+        try:
+            response2, text2, raw2 = self._nanobot_turn(follow)
+        except Exception as exc:
+            log(f"web_search follow-up failed: {exc}")
+            self._reply_text(DELEGATE_FALLBACK_TEXT, stream)
+            return
+        if written_web_search(text2) or not (text2 or "").strip():
+            log("chat route=nanobot intercept web_search again; fallback")
+            final = DELEGATE_FALLBACK_TEXT
+        else:
+            final = strip_delegation_markup(text2) if clean else text2
+            if not re.sub(r"\[[^\]]*\]", "", final or "").strip():
+                final = DELEGATE_FALLBACK_TEXT
+        if stream:
+            self._reply_text(final, True)
+        else:
+            self._reply_text(final, False, response2, raw2)
 
     def _admin_skills(self, path):
         """Page /admin/skills (skills learned by voice). Returns True when handled."""
@@ -1590,6 +1889,24 @@ class Handler(BaseHTTPRequestHandler):
             return
         if hermes_tasks.route(self, "GET", path, log=log):
             return
+        if path == "/health":
+            if health_enabled():
+                cfg = config()
+                self._json(200, {
+                    "status": "ok",
+                    "service": "geeuivoice-sidecar",
+                    "cosyvoice_enabled": cfg["cosyvoice_enabled"],
+                    "pocket_tts_enabled": cfg["pocket_tts_enabled"],
+                    "tts_engine": cfg["tts_engine"],
+                    "tts_format": cfg["tts_format"],
+                })
+            else:
+                # Désactivé explicitement (compatibilité temporaire avec un ancien APK).
+                self._json(404, {"error": "not found"})
+            return
+        if path == "/robot/nanobot-model":
+            self._json(200, _nanobot_model_status())
+            return
         if path == "/v1/models":
             with self._proxy(path) as response:
                 self._raw(response.status, response.read(), response.headers.get("Content-Type"))
@@ -1610,12 +1927,86 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/config":
             self._json(200, {**config(), **hermes_tasks.public_config(), **robot_channel.public_config()})
             return
+        if self._config_page(path):
+            return
         if path != "/mood":
             self._json(404, {"error": "not found"})
             return
         now = time.time()
         decay(now)
         self._json(200, {"emotion": mood["emotion"], "intensity": round(mood["intensity"], 3)})
+
+    def _config_page(self, path, body=b""):
+        """Page /robot/config et son API /robot/config/settings. True si traité."""
+        if path not in ("/robot/config", "/robot/config/", "/robot/config/settings"):
+            return False
+        if self.command == "GET":
+            if path == "/robot/config/settings":
+                self._json(200, self._config_state())
+            else:
+                self._raw(200, sidecar_config.page(), "text/html; charset=utf-8")
+            return True
+        if self.command == "POST" and path == "/robot/config/settings":
+            code, err = sidecar_config.write_check(self.headers, self.client_address[0])
+            if err:
+                if code == 401:
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", 'Basic realm="RUX", charset="UTF-8"')
+                    body = json.dumps({"error": err}, ensure_ascii=False).encode()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self._json(code, {"error": err})
+                return True
+            if len(body) > 65536:
+                self._json(413, {"error": "requête trop grande"})
+                return True
+            try:
+                data = json.loads(body.decode("utf-8") or "{}")
+            except (ValueError, UnicodeDecodeError):
+                self._json(400, {"error": "json invalide"})
+                return True
+            if not isinstance(data, dict):
+                self._json(400, {"error": "objet JSON attendu"})
+                return True
+            values = data.get("values") or {}
+            resets = data.get("reset") or []
+            ok, errors = sidecar_config.save(values, resets, DEFAULTS)
+            keys = sorted(set(values) | set(resets)) if isinstance(values, dict) and isinstance(resets, list) else []
+            log(f"config page save from {self.client_address[0]} ok={ok} keys={keys} errors={errors}")
+            if not ok:
+                self._json(400, {"errors": errors})
+                return True
+            self._json(200, {"ok": True, **self._config_state()})
+            return True
+        self._json(405, {"error": "méthode non permise"})
+        return True
+
+    def _config_state(self):
+        voices = []
+        try:
+            cfg = config()
+            if cfg["pocket_tts_url"]:
+                voices = sorted(pocket_voice_names(cfg))
+        except Exception:
+            voices = []
+        models = []
+        try:
+            with urlopen(config()["lemonade_host"] + "/models", timeout=3) as response:
+                data = json.loads(response.read().decode())
+            models = sorted(m.get("id") for m in data.get("data", []) if isinstance(m, dict) and m.get("id"))
+        except Exception:
+            models = []
+        return {
+            "fields": sidecar_config.current(DEFAULTS),
+            "groups": [{"id": g, "label": label} for g, label in sidecar_config.GROUPS],
+            "voices": voices,
+            "stt_models": models,
+            "admin_key_set": sidecar_config.admin_key_set(),
+            "settings_file": str(sidecar_config.settings_path()),
+        }
 
     def _admin_ok(self):
         key = env("SIDECAR_ADMIN_KEY")
@@ -1666,6 +2057,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if hermes_tasks.route(self, "POST", path, body, lemonade_host=cfg["lemonade_host"],
                               chat_model=cfg["chat_model"], log=log):
+            return
+        if self._config_page(path, body):
             return
         if path == "/v1/audio/transcriptions":
             self._transcribe(body)
@@ -1742,6 +2135,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    saved = sidecar_config.load_saved()
+    if saved:
+        log(f"config page: réglages enregistrés appliqués {saved}")
     cfg = config()
     log(f"listen 0.0.0.0:{cfg['bind_port']} advertised {cfg['emo_host']}")
     log(json.dumps(cfg))
